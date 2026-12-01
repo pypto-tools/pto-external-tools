@@ -1,6 +1,7 @@
 """Run a genuine Center/Agent/executor round trip on a disposable Actions VM."""
 import argparse
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,11 +13,12 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import catalog
-from adapter import TOOLS, WRITES
+from adapter import TOOLS, WRITES, platform_key
 
 UNITS = Path("/etc/systemd/system")
 HOME = Path("/home/pypto-tools/pto-agent")
@@ -106,25 +108,6 @@ def node_fixture(center, platform):
     # Use an actual trusted Node binary in the fixture's isolated search path.
     shutil.copyfile(Path(node_bin).resolve(), namespace / "bin/node")
     (namespace / "bin/node").chmod(0o755)
-    run("groupadd", "--system", "pto-agent")
-    run("useradd", "--system", "--gid", "pto-agent", "--no-create-home", "--shell", "/usr/sbin/nologin", "pto-agent")
-    app, cfg, state = HOME / "app", HOME / "config", HOME / "state"
-    app.mkdir(parents=True)
-    cfg.mkdir()
-    state.mkdir(mode=0o700)
-    shutil.chown(state, "pto-agent", "pto-agent")
-    for binary in ("pto-agent", "pto-executor"):
-        shutil.copy2(platform / "bin" / binary, app / binary)
-    shutil.copy(center.keys / "release.pub", cfg / "release.pub")
-    shutil.copy(center.cert, cfg / "center-ca.pem")
-    (cfg / "executor-units.json").write_text("{}\n")
-    (cfg / "agent.env").write_text("NODE_NAME=" + NODE + "\nCENTER_URL=https://127.0.0.1:18181\n")
-    with (cfg / "invite").open("wb") as f:
-        run(center.cli, "invite", "--state", center.state, "--node", NODE, "--group", "CI", stdout=f)
-    shutil.chown(cfg / "invite", "root", "pto-agent")
-    (cfg / "invite").chmod(0o640)
-    for name in ("pto-agent.service", "pto-executor.service", "pto-executor.socket", "pto-managed@.service"):
-        shutil.copy2(platform / "deploy" / name, UNITS / name)
     run("/usr/bin/python3", "-EB", ROOT / "scripts/install-node.py")
     units = ["pto-agent.service"] + [f"pto-maint-{tool}-{action}@.service" for tool in TOOLS for action in WRITES]
     for name in units:
@@ -133,8 +116,26 @@ def node_fixture(center, platform):
         (drop / "fixture.conf").write_text(
             f"[Service]\nBindPaths={namespace}/bin:/usr/local/bin {namespace}/modules:/usr/local/lib/node_modules\n"
             + ("PrivateTmp=yes\n" if name == "pto-agent.service" else ""))
-    run("systemctl", "daemon-reload")
-    run("systemctl", "start", "pto-executor.socket", "pto-agent.service")
+    # Use the same installer entry point, permission checks and enrollment as a new host.
+    assets = {"__main__.py": (platform / "deploy/install-agent.py").read_bytes(),
+              "release.pub": (center.keys / "release.pub").read_bytes(), "center-ca.pem": center.cert.read_bytes(),
+              "executor-units.json": b"{}"}
+    arch = {"linux-x64": "amd64", "linux-arm64": "arm64"}[platform_key()]
+    for binary in ("pto-agent", "pto-executor"):
+        assets[binary + "-" + arch] = (platform / "bin" / binary).read_bytes()
+    for name in ("pto-agent.service", "pto-executor.service", "pto-executor.socket", "pto-managed@.service"):
+        assets[name] = (platform / "deploy" / name).read_bytes()
+    assets["profile.json"] = json.dumps({"version": "v0.3.0", "center": "https://127.0.0.1:18181",
+        "sha256": {k: hashlib.sha256(v).hexdigest() for k, v in assets.items()}}).encode()
+    with tempfile.TemporaryDirectory() as tmp:
+        installer, invite = Path(tmp) / "install.pyz", Path(tmp) / "invite"
+        with zipfile.ZipFile(installer, "w") as archive:
+            for name, raw in assets.items():
+                archive.writestr(name, raw)
+        with invite.open("wb") as f:
+            run(center.cli, "invite", "--state", center.state, "--node", NODE, "--group", "CI", stdout=f)
+        invite.chmod(0o600)
+        run("/usr/bin/python3", installer, "--node", NODE, "--invite-file", invite)
     center.until(lambda s: any(o["tool"] == "pto-agent" and o.get("executor") for o in s["inventory"]), "executor enrollment")
 
 

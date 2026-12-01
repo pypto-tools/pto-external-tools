@@ -19,3 +19,6 @@ openssl pkeyutl -verify -pubin -inkey release.pem -rawin -in SHA256SUMS -sigfile
 awk -v asset="$archive" '$2 == asset {print $1 "  " asset}' SHA256SUMS | sha256sum --check --strict -
 tar -xzf "$archive" bin/pto-center bin/pto-agent bin/pto-executor \
   deploy/pto-agent.service deploy/pto-executor.service deploy/pto-executor.socket deploy/pto-managed@.service
+installer=https://raw.githubusercontent.com/pypto-tools/pto-center/101a3443c56db0d8f75d7dd8935cdc55bcb8452b/deploy/install-agent.py
+curl --fail --silent --show-error --proto '=https' --retry 3 -o deploy/install-agent.py "$installer"
+echo '6a7cd9e7a3aa3588ea452dcb74012466e38430362bb5f4508dd30628b8d69ac0  deploy/install-agent.py' | sha256sum --check -

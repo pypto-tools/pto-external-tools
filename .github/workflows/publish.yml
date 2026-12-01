@@ -1,0 +1,60 @@
+name: Publish signed external tools
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 */6 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: signed-catalog-main
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'pypto-tools/pto-external-tools' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/verify.yml
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-inputs
+          path: ${{ runner.temp }}/plans
+      - if: needs.verify.outputs.changed == 'true'
+        run: bash scripts/fetch-platform.sh "$RUNNER_TEMP/platform"
+      - name: Sign each tested version with the repository key
+        if: needs.verify.outputs.changed == 'true'
+        env:
+          PTO_SIGNING_KEY: ${{ secrets.PTO_SIGNING_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f -- "$key"' EXIT
+          : "${PTO_SIGNING_KEY:?Missing release environment secret}"
+          printf '%s\n' "$PTO_SIGNING_KEY" > "$key"
+          unset PTO_SIGNING_KEY
+          python3 -B scripts/catalog.py publish --cli "$RUNNER_TEMP/platform/bin/pto-center" --signing-key "$key" --public-key publisher/release.pub --plans "$RUNNER_TEMP/plans" --out .
+      - name: Commit verified catalogs
+        if: needs.verify.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- catalog releases
+          if ! git diff --staged --quiet; then
+            git commit -m 'Publish verified external tool versions'
+            git push origin HEAD:refs/heads/main
+          fi
+      - name: Publish or verify immutable GitHub Release attachments
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/github-releases.py "$RUNNER_TEMP/plans"

@@ -1,0 +1,193 @@
+"""Run a genuine Center/Agent/executor round trip on a disposable Actions VM."""
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import catalog
+from adapter import TOOLS, WRITES
+
+UNITS = Path("/etc/systemd/system")
+HOME = Path("/home/pypto-tools/pto-agent")
+NODE = "external-smoke"
+REPO = "pypto-tools/pto-external-tools"
+HOST = "127.0.0.1"
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+class Center:
+    def __init__(self, cli, work):
+        self.cli, self.state = cli, work / "center"
+        self.keys = work / "platform-keys"
+        run(cli, "keygen", "--dir", self.keys)
+        run(cli, "init", "--state", self.state, "--trust", self.keys / "release.pub")
+        cert, key = work / "ca.pem", work / "ca.key"
+        run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+            "-keyout", key, "-out", cert, stderr=subprocess.DEVNULL)
+        self.cert = cert
+        self.tls = ssl.create_default_context(cafile=cert)
+        token = (self.state / "admin.token").read_text().strip()
+        self.auth = base64.b64encode(("admin:" + token).encode()).decode()
+        self.process = subprocess.Popen([cli, "serve", "--local", "--state", self.state,
+                                         "--admin", HOST + ":18180", "--nodes", HOST + ":18181",
+                                         "--cert", cert, "--key", key])
+
+    def api(self, path, body=None):
+        raw = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request("https://" + HOST + ":18180/api/" + path, data=raw,
+                                     headers={"Authorization": "Basic " + self.auth, "X-PTO-Request": "1",
+                                              "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, context=self.tls, timeout=10) as res:
+                return json.load(res)
+        except urllib.error.HTTPError as err:
+            raise RuntimeError(f"{path} {err.code}: {err.read(4096).decode()}") from err
+
+    def until(self, find, label, timeout=360):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise RuntimeError("test Center exited")
+            try:
+                result = find(self.api("state"))
+                if result:
+                    return result
+            except urllib.error.URLError:
+                pass
+            time.sleep(1)
+        raise TimeoutError(label)
+
+    def action(self, tool, digest, action, want):
+        plan = self.api("preview", {"bundle": digest, "action": action, "nodes": [NODE]})
+        task = self.api("publish", {"id": plan["id"]})["tasks"][0]["taskId"]
+        receipt = self.until(lambda s: next((t for t in s["tasks"] if t["taskId"] == task and
+                                  t["state"] not in ("queued", "dispatched", "running")), None), action)
+        if receipt["state"] != want:
+            raise ValueError(f"{tool} {action}: {receipt}")
+        if action == "install" and want == "succeeded":
+            phases = receipt["result"]["phases"]
+            if any(phases[k]["state"] != "succeeded" for k in ("preflight", "install", "verify")):
+                raise ValueError(f"incomplete install receipt: {phases}")
+        print(tool, action, receipt["targetVersion"], receipt["state"], flush=True)
+
+
+def node_fixture(center, platform):
+    if HOME.exists() or (UNITS / "pto-agent.service").exists():
+        raise RuntimeError("the disposable runner already has a pto-agent")
+    # These runner image directories may grant its interactive runner account write access.
+    for path in ("/opt", "/usr/local", "/usr/local/bin", "/usr/local/lib", "/usr/local/libexec",
+                 "/usr/local/lib/node_modules", "/etc/systemd/system"):
+        d = Path(path)
+        d.mkdir(exist_ok=True)
+        os.chown(d, 0, 0)
+        d.chmod(0o755)
+    namespace = Path("/var/lib/pto-external-smoke")
+    namespace.mkdir(mode=0o755)
+    for name in ("bin", "modules"):
+        (namespace / name).mkdir(mode=0o755)
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        raise ValueError("Node.js required")
+    # Use an actual trusted Node binary in the fixture's isolated search path.
+    shutil.copyfile(Path(node_bin).resolve(), namespace / "bin/node")
+    (namespace / "bin/node").chmod(0o755)
+    run("groupadd", "--system", "pto-agent")
+    run("useradd", "--system", "--gid", "pto-agent", "--no-create-home", "--shell", "/usr/sbin/nologin", "pto-agent")
+    app, cfg, state = HOME / "app", HOME / "config", HOME / "state"
+    app.mkdir(parents=True)
+    cfg.mkdir()
+    state.mkdir(mode=0o700)
+    shutil.chown(state, "pto-agent", "pto-agent")
+    for binary in ("pto-agent", "pto-executor"):
+        shutil.copy2(platform / "bin" / binary, app / binary)
+    shutil.copy(center.keys / "release.pub", cfg / "release.pub")
+    shutil.copy(center.cert, cfg / "center-ca.pem")
+    (cfg / "executor-units.json").write_text("{}\n")
+    (cfg / "agent.env").write_text("NODE_NAME=" + NODE + "\nCENTER_URL=https://127.0.0.1:18181\n")
+    with (cfg / "invite").open("wb") as f:
+        run(center.cli, "invite", "--state", center.state, "--node", NODE, "--group", "CI", stdout=f)
+    shutil.chown(cfg / "invite", "root", "pto-agent")
+    (cfg / "invite").chmod(0o640)
+    for name in ("pto-agent.service", "pto-executor.service", "pto-executor.socket", "pto-managed@.service"):
+        shutil.copy2(platform / "deploy" / name, UNITS / name)
+    run("/usr/bin/python3", "-EB", ROOT / "scripts/install-node.py")
+    units = ["pto-agent.service"] + [f"pto-maint-{tool}-{action}@.service" for tool in TOOLS for action in WRITES]
+    for name in units:
+        drop = UNITS / (name + ".d")
+        drop.mkdir()
+        (drop / "fixture.conf").write_text(
+            f"[Service]\nBindPaths={namespace}/bin:/usr/local/bin {namespace}/modules:/usr/local/lib/node_modules\n"
+            + ("PrivateTmp=yes\n" if name == "pto-agent.service" else ""))
+    run("systemctl", "daemon-reload")
+    run("systemctl", "start", "pto-executor.socket", "pto-agent.service")
+    center.until(lambda s: any(o["tool"] == "pto-agent" and o.get("executor") for o in s["inventory"]), "executor enrollment")
+
+
+def exercise(args):
+    tool = args.tool
+    recipes = catalog.load(args.plans / (tool + ".json"))
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        center = Center(args.platform / "bin/pto-center", work)
+        try:
+            center.until(lambda s: True, "startup", 30)
+            keys = work / "test-tool-key"
+            run(center.cli, "keygen", "--dir", keys)
+            public = keys / "release.pub"
+            center.api("tool-publisher", {"repository": REPO, "tool": tool, "publicKey": public.read_text().strip()})
+            node_fixture(center, args.platform)
+            versions = []
+            for recipe in recipes:
+                bundle = work / (recipe["version"] + ".json")
+                catalog.pack(center.cli, keys / "signing.key", public, bundle, recipe, tool)
+                versions.append(center.api("register", catalog.load(bundle))["digest"])
+            for action in WRITES:
+                center.api("executor-grants", {"action": action, "bundle": versions[0], "groups": ["CI"], "expectedGroups": []})
+            center.action(tool, versions[0], "probe", "succeeded")
+            def observed(presence, version=""):
+                center.until(lambda s: any(o["tool"] == tool and o["node"] == NODE and
+                    o["presence"] == presence and o.get("installedVersion", "") == o.get("runningVersion", "") == version
+                    for o in s["inventory"]), f"{tool} inventory: {presence} {version}", 20)
+            observed("absent")
+            center.action(tool, versions[0], "install", "succeeded")
+            observed("present", recipes[0]["version"])
+            if len(versions) > 1:
+                center.action(tool, versions[-1], "update", "succeeded")
+                observed("present", recipes[-1]["version"])
+                center.action(tool, versions[0], "rollback", "succeeded")
+                observed("present", recipes[0]["version"])
+            center.action(tool, versions[0], "install", "skipped")
+            center.action(tool, versions[0], "probe", "succeeded")
+        finally:
+            if sys.exc_info()[0]:
+                subprocess.run(["journalctl", "--no-pager", "-n", "65", "-u", "pto-agent.service",
+                                "-u", "pto-executor.service", "-u", f"pto-maint-{tool}-*"], check=False)
+            subprocess.run(["systemctl", "stop", "pto-agent.service", "pto-executor.socket", "pto-executor.service"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            center.process.terminate()
+            center.process.wait(timeout=20)
+
+
+if __name__ == "__main__":
+    if os.environ.get("PTO_DISPOSABLE_ACTIONS_VM") != "1" or os.geteuid() != 0:
+        sys.exit("requires an explicitly selected disposable GitHub Actions VM")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("platform", type=Path)
+    parser.add_argument("plans", type=Path)
+    parser.add_argument("tool", choices=TOOLS)
+    exercise(parser.parse_args())

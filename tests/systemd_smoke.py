@@ -1,6 +1,7 @@
 """Run a genuine Center/Agent/executor round trip on a disposable Actions VM."""
 import argparse
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -100,7 +101,7 @@ def node_fixture(center, platform):
         d.chmod(0o755)
     namespace = Path("/var/lib/pto-external-smoke")
     namespace.mkdir(mode=0o755)
-    for name in ("bin", "modules"):
+    for name in ("bin", "modules", "native"):
         (namespace / name).mkdir(mode=0o755)
     node_bin = shutil.which("node")
     if node_bin is None:
@@ -114,7 +115,7 @@ def node_fixture(center, platform):
         drop = UNITS / (name + ".d")
         drop.mkdir()
         (drop / "fixture.conf").write_text(
-            f"[Service]\nBindPaths={namespace}/bin:/usr/local/bin {namespace}/modules:/usr/local/lib/node_modules\n"
+            f"[Service]\nBindPaths={namespace}/bin:/usr/local/bin {namespace}/modules:/usr/local/lib/node_modules {namespace}/native:/usr/local/lib/pto-external-tools\n"
             + ("PrivateTmp=yes\n" if name == "pto-agent.service" else ""))
     # Use the same installer entry point, permission checks and enrollment as a new host.
     assets = {"__main__.py": (platform / "deploy/install-agent.py").read_bytes(),
@@ -137,6 +138,23 @@ def node_fixture(center, platform):
         invite.chmod(0o600)
         run("/usr/bin/python3", installer, "--node", NODE, "--invite-file", invite)
     center.until(lambda s: any(o["tool"] == "pto-agent" and o.get("executor") for o in s["inventory"]), "executor enrollment")
+
+
+@contextmanager
+def clean_system_entry(tool):
+    # The disposable Ubuntu images can ship a distro-owned tmux or fish.
+    # Restore it even when the lifecycle test fails.
+    entry = Path("/usr/bin") / TOOLS[tool][1]
+    if not os.path.lexists(entry):
+        yield
+        return
+    with tempfile.TemporaryDirectory(dir=entry.parent) as work:
+        saved = Path(work) / entry.name
+        entry.rename(saved)
+        try:
+            yield
+        finally:
+            saved.rename(entry)
 
 
 def exercise(args):
@@ -193,4 +211,6 @@ if __name__ == "__main__":
     parser.add_argument("platform", type=Path)
     parser.add_argument("plans", type=Path)
     parser.add_argument("tool", choices=TOOLS)
-    exercise(parser.parse_args())
+    args = parser.parse_args()
+    with clean_system_entry(args.tool):
+        exercise(args)

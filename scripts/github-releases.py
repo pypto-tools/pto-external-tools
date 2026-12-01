@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 
-from catalog import TOOLS, load, numbers
+from catalog import load, numbers, planned_tools
 
 
 def gh(*args, check=True):
@@ -20,7 +20,7 @@ def publish(root, plans):
     if os.environ.get("GITHUB_REPOSITORY") != "pypto-tools/pto-external-tools" or os.environ.get("GITHUB_REF") != "refs/heads/main":
         raise ValueError("formal tool releases run only on the repository's main branch")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    for tool in TOOLS:
+    for tool in planned_tools(plans):
         for recipe in load(plans / (tool + ".json")):
             version = recipe["version"]
             numbers(version)

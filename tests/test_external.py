@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import adapter
 import catalog
 import maintenance
+import native
 import packages
 
 
@@ -24,6 +25,24 @@ def digest(raw):
 
 
 def recipe(tool, version):
+    if tool in adapter.NATIVE_COMMANDS:
+        upstream = version[1:]
+        if tool == "miniconda":
+            upstream += "-0"
+        if tool == "tmux":
+            upstream = upstream.rsplit(".", 1)[0]
+        assets = {}
+        for key in native.ARCHES:
+            if tool in native.REPOS:
+                tag, name = native.github_asset(tool, upstream, key)
+                url = f"https://github.com/{native.REPOS[tool]}/releases/download/{tag}/{name}"
+            elif tool == "miniconda":
+                url = native.ANACONDA + native.miniconda_name(upstream, key)
+            else:
+                suffix = "linux-x64/cli_linux_x64" if key == "linux-x64" else "linux-arm/cli_linux_arm64"
+                url = f"https://storage.googleapis.com/antigravity-public/antigravity-cli/{upstream}-123/{suffix}.tar.gz"
+            assets[key] = {"url": url, "digest": "0" * (128 if tool == "antigravity" else 64)}
+        return {"format": 2, "tool": tool, "upstream": upstream, "version": version, "assets": assets}
     return {"format": 1, "tool": tool, "version": version,
             "integrity": {k: digest(k.encode()) for k in ("wrapper", *packages.PLATFORMS)}}
 
@@ -31,12 +50,16 @@ def recipe(tool, version):
 def fake_tree(tool, approved, arch, dest):
     package, _, entry = adapter.TOOLS[tool]
     version = approved["version"][1:]
-    label = "codex-cli " + version if tool == "codex-cli" else version + " (Claude Code)"
+    labels = {"codex-cli": "codex-cli " + version, "claude-code": version + " (Claude Code)",
+              "fish": "fish, version " + version, "tmux": "tmux " + version.rsplit(".", 1)[0],
+              "antigravity": version, "herdr": "herdr " + version, "miniconda": "conda " + version}
+    label = labels[tool]
     program = dest / entry
     program.parent.mkdir(parents=True)
     program.write_text("#!/bin/sh\nprintf '%s\\n' '" + label + "'\n")
     program.chmod(0o755)
-    (dest / "package.json").write_text(json.dumps({"name": package, "version": version}))
+    metadata = "package.json" if tool in adapter.NPM_TOOLS else ".pto-package.json"
+    (dest / metadata).write_text(json.dumps({"name": package, "version": version}))
 
 
 class AdapterTest(unittest.TestCase):
@@ -107,6 +130,71 @@ class AdapterTest(unittest.TestCase):
             self.assertFalse(supported)
             with self.assertRaisesRegex(ValueError, "仅支持盘点"):
                 maintenance.apply("codex-cli", "update", "v2.0.0", recipe("codex-cli", "v2.0.0"), prefix, other)
+
+    def test_refresh_scope_and_changed_matrix(self):
+        self.assertEqual(set(catalog.selected_tools("schedule", {})), {"codex-cli", "claude-code", "antigravity"})
+        self.assertEqual(catalog.selected_tools("workflow_dispatch", {"fish": True, "tmux": True}), ["fish", "tmux"])
+        self.assertEqual(catalog.selected_tools("workflow_dispatch", {"all": True}), list(adapter.TOOLS))
+        with self.assertRaises(ValueError):
+            catalog.selected_tools("workflow_dispatch", {})
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "plans"
+            current = catalog.stored_recipe(ROOT / "catalog/codex-cli.json")
+            def latest(tool, target):
+                return current if tool == "codex-cli" else recipe("fish", "v1.0.0")
+            with patch.object(catalog, "resolve", side_effect=latest) as fetch:
+                self.assertEqual(catalog.discover(out, ["codex-cli", "fish"]), ["fish"])
+                self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(catalog.planned_tools(out), ["codex-cli", "fish"])
+            with patch.object(catalog, "resolve", side_effect=latest):
+                catalog.discover(out, ["fish"])
+            self.assertEqual(catalog.planned_tools(out), ["fish"])
+
+    def test_installer_index_and_versions(self):
+        rows = []
+        for version in ("26.9.4-0", "26.9.4-1"):
+            for key in native.ARCHES:
+                name = native.miniconda_name(version, key)
+                rows.append(f'<tr><td><a href="{name}">{name}</a></td><td>size</td><td>date</td><td>{"a"*64}</td></tr>')
+        with patch.object(native, "read_metadata", return_value="".join(rows).encode()):
+            conda = native.resolve("miniconda")
+            self.assertEqual(conda["version"], "v26.9.4001")
+            self.assertEqual(native.resolve("miniconda", "26.9.4-0")["version"], "v26.9.4000")
+        self.assertEqual(adapter.tmux_version("3.7c"), "v3.7.3")
+        conda["assets"]["linux-x64"]["url"] = "https://example.org/installer.sh"
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            native.validate(conda, "miniconda", conda["version"])
+
+    def test_miniconda_switch_preserves_absolute_prefix_and_envs(self):
+        # A batch installer with an embedded prefix exercises the actual download,
+        # checksum, install, atomic switch and version probe without a 200 MB fixture.
+        installer = b"""set -eu
+case "$0" in *.sh) ;; *) exit 1 ;; esac
+test "$1" = -b && test "$2" = -p
+mkdir -p "$3/bin"
+printf '%s\\n' '#!/bin/sh' "test -d '$3/bin' || exit 1" 'echo conda 26.9.4' > "$3/bin/conda"
+chmod 755 "$3/bin/conda"
+"""
+        digest = hashlib.sha256(installer).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp)
+            prefix.chmod(0o755)
+            other = prefix / "other"
+            def apply(action, upstream):
+                target = native.catalog_version("miniconda", upstream)
+                assets = {key: {"url": native.ANACONDA + native.miniconda_name(upstream, key), "digest": digest}
+                          for key in native.ARCHES}
+                plan = {"format": 2, "tool": "miniconda", "version": target, "upstream": upstream, "assets": assets}
+                with patch.object(native.urllib.request, "urlopen", return_value=io.BytesIO(installer)):
+                    maintenance.apply("miniconda", action, target, plan, prefix, other)
+                self.assertEqual(adapter.inspect("miniconda", prefix, other)[0]["runningVersion"], target)
+                return (prefix / "bin/conda").resolve().parents[1]
+            original = apply("install", "26.9.4-0")
+            envs = original / "envs"
+            envs.mkdir()
+            self.assertNotEqual(apply("update", "26.9.4-1"), original)
+            self.assertEqual(apply("rollback", "26.9.4-0"), original)
+            self.assertTrue(envs.is_dir())
 
     def test_signed_inputs_and_npm_archives(self):
         r = recipe("codex-cli", "v1.0.0")

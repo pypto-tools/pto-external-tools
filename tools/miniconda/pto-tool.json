@@ -1,0 +1,20 @@
+{
+  "apiVersion": "pto-center/v1",
+  "id": "miniconda",
+  "source": {
+    "type": "git",
+    "repository": "pypto-tools/pto-external-tools"
+  },
+  "adapter": "adapter.py",
+  "capabilities": [
+    "probe",
+    "update",
+    "install",
+    "rollback"
+  ],
+  "systemActions": {
+    "install": "native-maintenance",
+    "update": "native-maintenance",
+    "rollback": "native-maintenance"
+  }
+}

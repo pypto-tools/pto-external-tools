@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Standalone pto-center adapter; the same source is packed for both tools."""
+"""Standalone pto-center adapter; shared by the signed tool bundles."""
 import json
 import os
 import platform
@@ -11,10 +11,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-TOOLS = {
+NPM_TOOLS = {
     "codex-cli": ("@openai/codex", "codex", "bin/codex.js"),
     "claude-code": ("@anthropic-ai/claude-code", "claude", "bin/claude.exe"),
 }
+NATIVE_COMMANDS = {"antigravity": "agy", "fish": "fish", "tmux": "tmux", "herdr": "herdr", "miniconda": "conda"}
+TOOLS = {**NPM_TOOLS, **{tool: (tool, cmd, "bin/" + cmd) for tool, cmd in NATIVE_COMMANDS.items()}}
 WRITES = ("install", "update", "rollback")
 PREFIX = Path("/usr/local")
 NUMBER = r"(?:0|[1-9][0-9]{0,8})"
@@ -26,6 +28,14 @@ def numbers(version):
     if not match:
         raise ValueError("需要确切的稳定版本 vX.Y.Z")
     return tuple(map(int, match.groups()))
+
+
+def tmux_version(upstream):
+    match = re.fullmatch(rf"({NUMBER})\.({NUMBER})([a-z]?)", upstream)
+    if not match:
+        raise ValueError("unsupported tmux release: " + upstream)
+    major, minor, letter = match.groups()
+    return f"v{major}.{minor}.{ord(letter) - 96 if letter else 0}"
 
 
 def platform_key():
@@ -56,21 +66,41 @@ def observed_version(tool, entry):
             user = pwd.getpwnam("nobody")
             os.chown(home, user.pw_uid, user.pw_gid)
             identity = dict(user=user.pw_uid, group=user.pw_gid, extra_groups=[])
-        proc = subprocess.run([str(entry), "--version"], cwd=home,
+        flag = "-V" if tool == "tmux" else "--version"
+        proc = subprocess.run([str(entry), flag], cwd=home,
                               env={"HOME": home, "LANG": "C", "PATH": "/usr/local/bin:/usr/bin:/bin",
                                    "DISABLE_AUTOUPDATER": "1"}, **identity,
                               capture_output=True, text=True, timeout=20)
-    pattern = r"codex-cli ([0-9.]+)" if tool == "codex-cli" else r"([0-9.]+) \(Claude Code\)"
-    match = re.fullmatch(pattern, proc.stdout.strip())
+    patterns = {
+        "codex-cli": r"codex-cli ([0-9.]+)",
+        "claude-code": r"([0-9.]+) \(Claude Code\)",
+        "fish": r"fish, version ([0-9.]+)",
+        "tmux": r"tmux ([0-9.]+[a-z]?)",
+        "herdr": r"(?:herdr )?v?([0-9.]+)",
+        "antigravity": r"(?:(?:Antigravity CLI|agy) )?v?([0-9.]+)",
+        "miniconda": r"conda ([0-9.]+)",
+    }
+    match = re.fullmatch(patterns[tool], proc.stdout.strip(), re.IGNORECASE)
     if proc.returncode or not match:
-        raise ValueError("无法从 CLI 入口确认版本")
+        raise ValueError(f"无法从 {tool} 入口确认版本: {proc.stdout.strip()[:120]}")
+    if tool == "tmux":
+        return tmux_version(match.group(1))
     version = "v" + match.group(1)
+    if tool == "miniconda":
+        marker = entry.resolve().parents[1] / ".pto-miniconda.json"
+        if marker.is_file():
+            identity = json.loads(marker.read_bytes())
+            if identity["conda"] != version:
+                raise ValueError("Miniconda base 的 conda 版本已变化")
+            version = identity["version"]
     numbers(version)
     return version
 
 
 def paths(tool, prefix):
     package, command, relative_bin = TOOLS[tool]
+    if tool in NATIVE_COMMANDS:
+        return prefix / "lib/pto-external-tools" / tool, prefix / "bin" / command, relative_bin
     return prefix / "lib/node_modules" / package, prefix / "bin" / command, relative_bin
 
 
@@ -91,7 +121,8 @@ def inspect(tool, prefix=PREFIX, other_bin=Path("/usr/bin")):
         raise ValueError("发现软件包目录但缺少命令入口，请核对安装")
     version = observed_version(tool, entry)
     if standard and slot.is_dir() and not slot.is_symlink():
-        meta = json.loads((slot / "package.json").read_bytes())
+        metadata = "package.json" if tool in NPM_TOOLS else ".pto-package.json"
+        meta = json.loads((slot / metadata).read_bytes())
         standard = meta.get("name") == package and "v" + str(meta.get("version")) == version
     else:
         standard = False

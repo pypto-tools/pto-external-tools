@@ -9,7 +9,7 @@ from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1] / "node"
 sys.path.insert(0, str(SOURCE))
-from adapter import TOOLS, WRITES
+from adapter import NPM_TOOLS, TOOLS, WRITES
 from maintenance import directory, sync_dir
 
 MARK = "# Managed by pto-external-tools\n"
@@ -46,10 +46,11 @@ def install():
     modules = Path("/usr/local/lib/node_modules")
     units = Path("/etc/systemd/system")
     lib = Path("/usr/local/libexec/pto-external-tools")
-    files = {name: (SOURCE / name).read_bytes() for name in ("adapter.py", "packages.py", "maintenance.py")}
+    files = {name: (SOURCE / name).read_bytes() for name in ("adapter.py", "packages.py", "native.py", "maintenance.py")}
     revision = hashlib.sha256(b"".join(hashlib.sha256(v).digest() for v in files.values())).hexdigest()
     image = lib / revision
-    for path in (modules, Path("/usr/local/bin"), units, image):
+    native = Path("/usr/local/lib/pto-external-tools")
+    for path in (native, modules, Path("/usr/local/bin"), units, image):
         for d in [*reversed(path.parents), path]:
             directory(d, create=True)
     for name, data in files.items():
@@ -67,13 +68,13 @@ TimeoutStartSec=30min
 NoNewPrivileges=yes
 ProtectHome=yes
 ProtectSystem=strict
-ReadWritePaths=/usr/local/bin /usr/local/lib/node_modules
+ReadWritePaths=/usr/local/bin {modules if tool in NPM_TOOLS else native}
 PrivateTmp=yes
 RestrictSUIDSGID=yes
 """
             publish(units / f"pto-maint-{tool}-{action}@.service", (MARK + unit).encode(), 0o644)
     subprocess.run(["systemctl", "daemon-reload"], check=True)
-    print("已安装 Codex CLI、Claude Code 的六个维护单元")
+    print(f"已安装 {len(TOOLS)} 个工具的 {len(TOOLS) * len(WRITES)} 个维护单元")
 
 
 if __name__ == "__main__":

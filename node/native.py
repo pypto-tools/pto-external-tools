@@ -204,7 +204,9 @@ def materialize(tool, recipe, key, dest):
     entry = dest / "bin" / NATIVE_COMMANDS[tool]
     entry.parent.mkdir(parents=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
-        archive = Path(tmp) / "download"
+        # The Miniconda shell installer checks its own .sh suffix at startup.
+        filename = miniconda_name(recipe["upstream"], key) if tool == "miniconda" else "download"
+        archive = Path(tmp) / filename
         download(recipe["assets"][key], archive)
         if tool == "miniconda":
             install_conda(archive, recipe, key, dest.parent.parent / "miniconda-prefixes", entry)

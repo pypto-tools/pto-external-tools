@@ -169,6 +169,7 @@ class AdapterTest(unittest.TestCase):
         # A batch installer with an embedded prefix exercises the actual download,
         # checksum, install, atomic switch and version probe without a 200 MB fixture.
         installer = b"""set -eu
+case "$0" in *.sh) ;; *) exit 1 ;; esac
 test "$1" = -b && test "$2" = -p
 mkdir -p "$3/bin"
 printf '%s\\n' '#!/bin/sh' "test -d '$3/bin' || exit 1" 'echo conda 26.9.4' > "$3/bin/conda"

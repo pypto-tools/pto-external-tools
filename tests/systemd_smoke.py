@@ -139,6 +139,8 @@ def node_fixture(center, platform):
 
 
 def exercise(args):
+    # Match the installer for both the generated CA file and the Agent config.
+    os.umask(0o022)
     tool = args.tool
     recipes = catalog.load(args.plans / (tool + ".json"))
     with tempfile.TemporaryDirectory() as tmp:

@@ -8,7 +8,8 @@ import tarfile
 import tempfile
 import urllib.request
 
-from adapter import TOOLS, numbers
+import native
+from adapter import NATIVE_COMMANDS, TOOLS, numbers
 
 REGISTRY = "https://registry.npmjs.org"
 PLATFORMS = ("linux-x64", "linux-arm64")
@@ -60,6 +61,8 @@ def integrity(value):
 
 
 def validate(recipe, tool, version):
+    if tool in NATIVE_COMMANDS:
+        return native.validate(recipe, tool, version)
     numbers(version)
     if recipe.get("format") != 1 or (recipe.get("tool"), recipe.get("version")) != (tool, version):
         raise ValueError("release recipe does not match this task")
@@ -70,6 +73,8 @@ def validate(recipe, tool, version):
 
 
 def resolve(tool, target="latest"):
+    if tool in NATIVE_COMMANDS:
+        return native.resolve(tool, target)
     if target != "latest":
         numbers(target)
     name, cmd, binary = TOOLS[tool]
@@ -143,6 +148,8 @@ def download_package(tool, recipe, key, dest):
 
 
 def materialize(tool, recipe, key, dest):
+    if tool in NATIVE_COMMANDS:
+        return native.materialize(tool, recipe, key, dest)
     package, _, bin_path = TOOLS[tool]
     download_package(tool, recipe, "wrapper", dest)
     platform_dir = dest / "node_modules" / (package + "-" + key)

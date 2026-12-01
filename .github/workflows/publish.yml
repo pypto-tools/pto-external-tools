@@ -1,6 +1,42 @@
 name: Publish signed external tools
 on:
   workflow_dispatch:
+    inputs:
+      all:
+        description: 刷新全部工具
+        type: boolean
+        default: false
+      codex-cli:
+        description: codex-cli
+        type: boolean
+        default: false
+      claude-code:
+        description: claude-code
+        type: boolean
+        default: false
+      antigravity:
+        description: antigravity
+        type: boolean
+        default: false
+      fish:
+        description: fish
+        type: boolean
+        default: false
+      tmux:
+        description: tmux
+        type: boolean
+        default: false
+      herdr:
+        description: herdr
+        type: boolean
+        default: false
+      miniconda:
+        description: miniconda
+        type: boolean
+        default: false
+      version:
+        description: 上游版本（可选，限单个工具，留空检查最新版）
+        type: string
   schedule:
     - cron: '17 */6 * * *'
 
@@ -15,6 +51,8 @@ jobs:
   verify:
     if: github.repository == 'pypto-tools/pto-external-tools' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/verify.yml
+    with:
+      refresh_inputs: ${{ toJSON(inputs) }}
   publish:
     needs: verify
     runs-on: ubuntu-24.04

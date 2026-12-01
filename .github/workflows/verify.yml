@@ -4,6 +4,10 @@ on:
     branches: [main]
   pull_request:
   workflow_call:
+    inputs:
+      refresh_inputs:
+        type: string
+        default: "{}"
     outputs:
       changed:
         value: ${{ jobs.prepare.outputs.changed }}
@@ -16,13 +20,16 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       changed: ${{ steps.plan.outputs.changed }}
+      tools: ${{ steps.plan.outputs.tools }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - run: python3 -B -m unittest discover -s tests -p 'test_*.py'
       - id: plan
-        run: python3 -B scripts/catalog.py discover --out "$RUNNER_TEMP/plans" --github-output "$GITHUB_OUTPUT"
+        env:
+          REFRESH_INPUTS: ${{ inputs.refresh_inputs }}
+        run: python3 -B scripts/catalog.py discover --event "$GITHUB_EVENT_NAME" --out "$RUNNER_TEMP/plans" --github-output "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: tested-inputs
@@ -37,7 +44,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        tool: [codex-cli, claude-code]
+        tool: ${{ fromJSON(needs.prepare.outputs.tools) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

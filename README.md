@@ -12,7 +12,7 @@
 1. 使用含「与此仓库明确登记的工具共用密钥」选项的 Center。进入「工具与配置 → 工具发布密钥 → 接入工具」，填写 `codex-cli` 和 `pypto-tools/pto-external-tools`，勾选共用密钥，选择「登记已有公钥」并粘贴本仓库的公开密钥。[查看 release.pub](publisher/release.pub)
 2. 同样登记 `claude-code`，使用「沿用此公钥」。分别点击「验证 GitHub 发布」，也可以等待 15 分钟的自动检查。两条记录各自跟踪 `catalog/<工具ID>.json`。
 3. 在指定节点上预置下文的维护单元。Center 管理员为该工具的 `install`、`update`、`rollback` 分别放行目标分组。新节点可在安装工作流中选择已登记的工具和确切版本。
-4. 需要回退时，在工具目录选择已登记的旧版本并下发 `rollback`。首次接入的 Center 如缺少旧版本，可上传对应 Release 的签名 JSON，或用仓库、完整提交 SHA 和 `releases/<工具ID>/vX.Y.Z.json` 导入。[工具发行包](https://github.com/pypto-tools/pto-external-tools/releases)
+4. 需要回退时，在工具目录选择已登记的旧版本并下发 `rollback`。缺少旧版本时，在 Center 仍登记着该版本签名公钥期间，上传对应 Release 的签名 JSON，或用仓库、完整提交 SHA 和 `releases/<工具ID>/vX.Y.Z.json` 导入。[工具发行包](https://github.com/pypto-tools/pto-external-tools/releases)
 
 ## 节点准备
 
@@ -39,7 +39,8 @@ sudo /usr/bin/python3 -EB /opt/pto-external-tools/scripts/install-node.py
 
 GitHub Actions 的 `Publish signed external tools` 每六小时读取 npm 官方稳定版，也可在 Actions 页手动运行。两个架构的临时主机使用相同版本和摘要，经实际 Center、Agent 和 systemd 执行器验证后，release 环境才可用 `PTO_SIGNING_KEY` 签名。每个工具和版本有独立的 GitHub Release，如 `codex-cli-v0.172.0`。Git 历史目录与 Release 附件保存相同的签名包。发现新版本只登记候选，节点变更由管理员在 Center 下发。
 
-- 发布私钥仅交给本仓库的 GitHub `release` 环境，公钥在 `publisher/release.pub`。同一仓库新增工具时，管理员仍要在 Center 明确登记该工具并授权。轮换密钥时把旧公钥存为 `publisher/retired-<指纹>.pub` 供历史文件复核，为所有使用者登记新公钥、更新仓库公钥和环境 Secret，再为新的工具版本发包。历史包保留原签名。
+- 发布私钥保存在本仓库的 GitHub `release` 环境，公钥在 `publisher/release.pub`。同一仓库新增工具时，管理员仍要在 Center 明确登记该工具并授权。
+- 轮换前，在每个 Center 登记需要保留用来回退的版本。把旧公钥存为 `publisher/retired-<指纹>.pub` 供发布流水线复核历史文件。逐个为工具登记新公钥，同时替换仓库的 `publisher/release.pub` 和 GitHub 环境 Secret，再为新的工具版本发包。Center 继续用原签名验证此前已登记的版本。
 - 每个工具的 Center 声明在 `tools/<id>/pto-tool.json`。系统级入口、允许的平台包和安装布局在 `node/adapter.py`、`node/packages.py` 中。增加工具时明确其官方来源、固定版本格式、预检、验证和回退行为，并把它加入兼容性测试矩阵。
 - `scripts/catalog.py discover` 生成带 `format`、`tool`、`version` 和 `integrity` 的输入。发布器把该输入作为 PTO 签名包的 payload；节点 root 维护单元逐项核对正式任务和摘要。上游更换分发格式或已发布版本的内容时，流水线会报错，原目录保持可用。
 

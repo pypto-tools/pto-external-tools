@@ -152,9 +152,7 @@ def host_capabilities(tool, standard):
             raise ValueError("缺少 Codex npm 入口所需的 Node.js")
     except ValueError as err:
         return ["probe"], str(err)
-    units = Path("/etc/systemd/system")
-    writes = [action for action in WRITES if (units / f"pto-maint-{tool}-{action}@.service").is_file()]
-    return ["probe", *writes], "已盘点" if len(writes) == len(WRITES) else "请核对外部工具维护单元"
+    return ["probe", *WRITES], "已盘点"
 
 
 def handle(task):

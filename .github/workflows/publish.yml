@@ -65,8 +65,9 @@ jobs:
         with:
           name: tested-inputs
           path: ${{ runner.temp }}/plans
-      - if: needs.verify.outputs.changed == 'true'
-        run: bash scripts/fetch-platform.sh "$RUNNER_TEMP/platform"
+      - run: bash scripts/fetch-platform.sh "$RUNNER_TEMP/platform" "$PTO_PLATFORM_VERSION"
+        env:
+          PTO_PLATFORM_VERSION: ${{ needs.verify.outputs.platform_version }}
       - name: Sign each tested version with the repository key
         if: needs.verify.outputs.changed == 'true'
         env:
@@ -81,6 +82,9 @@ jobs:
           printf '%s\n' "$PTO_SIGNING_KEY" > "$key"
           unset PTO_SIGNING_KEY
           python3 -B scripts/catalog.py publish --cli "$RUNNER_TEMP/platform/bin/pto-center" --signing-key "$key" --public-key publisher/release.pub --plans "$RUNNER_TEMP/plans" --out .
+      - name: Verify unchanged signed catalogs and history
+        if: needs.verify.outputs.changed != 'true'
+        run: python3 -B scripts/catalog.py publish --cli "$RUNNER_TEMP/platform/bin/pto-center" --public-key publisher/release.pub --plans "$RUNNER_TEMP/plans" --out .
       - name: Commit verified catalogs
         if: needs.verify.outputs.changed == 'true'
         run: |

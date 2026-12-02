@@ -6,6 +6,7 @@
     "repository": "pypto-tools/pto-external-tools"
   },
   "adapter": "adapter.py",
+  "maintenanceProgram": "maintenance.pyz",
   "capabilities": [
     "probe",
     "update",
@@ -13,8 +14,8 @@
     "rollback"
   ],
   "systemActions": {
-    "install": "native-maintenance",
-    "update": "native-maintenance",
-    "rollback": "native-maintenance"
+    "install": "signed-maintenance",
+    "update": "signed-maintenance",
+    "rollback": "signed-maintenance"
   }
 }

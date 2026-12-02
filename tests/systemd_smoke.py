@@ -89,12 +89,12 @@ class Center:
         print(tool, action, receipt["targetVersion"], receipt["state"], flush=True)
 
 
-def node_fixture(center, platform):
+def node_fixture(center, platform, tool):
     if HOME.exists() or (UNITS / "pto-agent.service").exists():
         raise RuntimeError("the disposable runner already has a pto-agent")
     # These runner image directories may grant its interactive runner account write access.
     for path in ("/opt", "/usr/local", "/usr/local/bin", "/usr/local/lib", "/usr/local/libexec",
-                 "/usr/local/lib/node_modules", "/etc/systemd/system"):
+                 "/usr/local/lib/node_modules", "/usr/local/lib/pto-external-tools", "/etc/systemd/system"):
         d = Path(path)
         d.mkdir(exist_ok=True)
         os.chown(d, 0, 0)
@@ -103,15 +103,15 @@ def node_fixture(center, platform):
     namespace.mkdir(mode=0o755)
     for name in ("bin", "modules", "native"):
         (namespace / name).mkdir(mode=0o755)
-    node_bin = shutil.which("node")
-    if node_bin is None:
-        raise ValueError("Node.js required")
-    # Use an actual trusted Node binary in the fixture's isolated search path.
-    shutil.copyfile(Path(node_bin).resolve(), namespace / "bin/node")
-    (namespace / "bin/node").chmod(0o755)
-    run("/usr/bin/python3", "-EB", ROOT / "scripts/install-node.py")
-    units = ["pto-agent.service"] + [f"pto-maint-{tool}-{action}@.service" for tool in TOOLS for action in WRITES]
-    for name in units:
+    if tool == "codex-cli":
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            raise ValueError("Codex requires Node.js")
+        shutil.copyfile(Path(node_bin).resolve(), namespace / "bin/node")
+        (namespace / "bin/node").chmod(0o755)
+    if any(UNITS.glob("pto-maint-*@.service")):
+        raise RuntimeError("the signed-action fixture requires a node with no preinstalled maintenance units")
+    for name in ("pto-agent.service", "pto-executor.service"):
         drop = UNITS / (name + ".d")
         drop.mkdir()
         (drop / "fixture.conf").write_text(
@@ -124,9 +124,12 @@ def node_fixture(center, platform):
     arch = {"linux-x64": "amd64", "linux-arm64": "arm64"}[platform_key()]
     for binary in ("pto-agent", "pto-executor"):
         assets[binary + "-" + arch] = (platform / "bin" / binary).read_bytes()
-    for name in ("pto-agent.service", "pto-executor.service", "pto-executor.socket", "pto-managed@.service"):
+    for name in ("pto-agent.service", "pto-executor.service", "pto-executor.socket", "pto-managed@.service",
+                 "pto-executor-update.service", "pto-executor-update.socket", "pto-executor-update.path"):
         assets[name] = (platform / "deploy" / name).read_bytes()
-    assets["profile.json"] = json.dumps({"version": "v0.3.0", "center": "https://127.0.0.1:18181",
+    assets["80-pto-update-proxy.conf"] = (platform / "deploy/pto-maint-.service.d/80-pto-update-proxy.conf").read_bytes()
+    version = subprocess.check_output([platform / "bin/pto-executor", "--version"], text=True).strip()
+    assets["profile.json"] = json.dumps({"version": version, "center": "https://127.0.0.1:18181",
         "sha256": {k: hashlib.sha256(v).hexdigest() for k, v in assets.items()}}).encode()
     with tempfile.TemporaryDirectory() as tmp:
         installer, invite = Path(tmp) / "install.pyz", Path(tmp) / "invite"
@@ -137,7 +140,7 @@ def node_fixture(center, platform):
             run(center.cli, "invite", "--state", center.state, "--node", NODE, "--group", "CI", stdout=f)
         invite.chmod(0o600)
         run("/usr/bin/python3", installer, "--node", NODE, "--invite-file", invite)
-    center.until(lambda s: any(o["tool"] == "pto-agent" and o.get("executor") for o in s["inventory"]), "executor enrollment")
+    center.until(lambda s: any(o["tool"] == "pto-agent" and o.get("signedMaintenance") for o in s["inventory"]), "signed maintenance support")
 
 
 @contextmanager
@@ -162,6 +165,9 @@ def exercise(args):
     os.umask(0o022)
     tool = args.tool
     recipes = catalog.load(args.plans / (tool + ".json"))
+    program = catalog.maintenance_program()
+    program_digest = hashlib.sha256(program).hexdigest()
+    packages = catalog.planned_versions(args.plans, tool, recipes, program_digest)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         center = Center(args.platform / "bin/pto-center", work)
@@ -170,13 +176,21 @@ def exercise(args):
             keys = work / "test-tool-key"
             run(center.cli, "keygen", "--dir", keys)
             public = keys / "release.pub"
-            center.api("tool-publisher", {"repository": REPO, "tool": tool, "publicKey": public.read_text().strip()})
-            node_fixture(center, args.platform)
+            center.api("tool-publisher", {"repository": REPO, "tool": tool, "publicKey": public.read_text().strip(),
+                                          "repositoryKey": True})
+            node_fixture(center, args.platform, tool)
             versions = []
             for recipe in recipes:
-                bundle = work / (recipe["version"] + ".json")
-                catalog.pack(center.cli, keys / "signing.key", public, bundle, recipe, tool)
-                versions.append(center.api("register", catalog.load(bundle))["digest"])
+                bundle = work / (packages[recipe["version"]] + ".json")
+                catalog.pack(center.cli, keys / "signing.key", public, bundle, recipe, tool, program)
+                registered = center.api("register", catalog.load(bundle))
+                if registered["maintenanceDigest"] != program_digest:
+                    raise ValueError("Center registered a different maintenance program")
+                versions.append(registered["digest"])
+                if len(versions) == 1:
+                    center.api("maintenance-grants", {"bundle": versions[0],
+                               "maintenanceDigest": registered["maintenanceDigest"],
+                               "expectedGroups": [], "groups": ["CI"]})
             for action in WRITES:
                 center.api("executor-grants", {"action": action, "bundle": versions[0], "groups": ["CI"], "expectedGroups": []})
             center.action(tool, versions[0], "probe", "succeeded")

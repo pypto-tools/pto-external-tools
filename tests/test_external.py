@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -68,7 +69,8 @@ class AdapterTest(unittest.TestCase):
             m = catalog.load(ROOT / "tools" / tool / "pto-tool.json")
             self.assertEqual(m["id"], tool)
             self.assertEqual(m["capabilities"], ["probe", "update", "install", "rollback"])
-            self.assertEqual(m["systemActions"], dict.fromkeys(adapter.WRITES, "native-maintenance"))
+            self.assertEqual(m["systemActions"], dict.fromkeys(adapter.WRITES, "signed-maintenance"))
+            self.assertEqual(m["maintenanceProgram"], "maintenance.pyz")
 
     def test_direction_and_preflight(self):
         absent = {"presence": "absent"}
@@ -139,16 +141,117 @@ class AdapterTest(unittest.TestCase):
             catalog.selected_tools("workflow_dispatch", {})
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "plans"
-            current = catalog.stored_recipe(ROOT / "catalog/codex-cli.json")
+            archived = ROOT / "releases/codex-cli/v0.172.0.json"
+            current = catalog.stored_recipe(archived)
+            snapshot = Path(tmp) / "catalog/codex-cli.json"
+            snapshot.parent.mkdir()
+            snapshot.write_bytes(archived.read_bytes())
             def latest(tool, target):
                 return current if tool == "codex-cli" else recipe("fish", "v1.0.0")
-            with patch.object(catalog, "resolve", side_effect=latest) as fetch:
-                self.assertEqual(catalog.discover(out, ["codex-cli", "fish"]), ["fish"])
+            with patch.object(catalog, "ROOT", Path(tmp)), patch.object(catalog, "maintenance_program", return_value=b"v1"), \
+                    patch.object(catalog, "resolve", side_effect=latest) as fetch:
+                # A legacy catalog needs a signed-program revision at the same upstream version.
+                self.assertEqual(catalog.discover(out, ["codex-cli", "fish"]), ["codex-cli", "fish"])
                 self.assertEqual(fetch.call_count, 2)
+                migrated = catalog.load(snapshot)
+                migrated["release"]["version"] = current["version"] + "+pto.1"
+                migrated["release"]["maintenanceProgram"] = base64.b64encode(b"v1").decode()
+                snapshot.write_bytes(catalog.dump(migrated))
+                history = Path(tmp) / "releases/codex-cli"
+                history.mkdir(parents=True)
+                (history / (migrated["release"]["version"] + ".json")).write_bytes(snapshot.read_bytes())
+                self.assertEqual(catalog.discover(out, ["codex-cli", "fish"]), ["fish"])
+                older = ROOT / "releases/codex-cli/v0.171.0.json"
+                (history / older.name).write_bytes(older.read_bytes())
+                self.assertEqual(catalog.discover(out, ["codex-cli", "fish"]), ["codex-cli", "fish"])
             self.assertEqual(catalog.planned_tools(out), ["codex-cli", "fish"])
-            with patch.object(catalog, "resolve", side_effect=latest):
+            with patch.object(catalog, "ROOT", Path(tmp)), patch.object(catalog, "maintenance_program", return_value=b"v1"), \
+                    patch.object(catalog, "resolve", side_effect=latest):
                 catalog.discover(out, ["fish"])
             self.assertEqual(catalog.planned_tools(out), ["fish"])
+
+    def test_immutable_revisions_follow_tested_maintenance_bytes(self):
+        tool = "fish"
+        version = "v1.0.0"
+        approved = recipe(tool, version)
+        program = catalog.maintenance_program()
+        self.assertEqual(program, catalog.maintenance_program())
+
+        # Exercise the publishing/selection logic without the production signing key.
+        def sign(args, **kwargs):
+            stage = args[args.index("--dir") + 1]
+            release = {"version": args[args.index("--version") + 1],
+                       "manifest": catalog.load(stage / "pto-tool.json"),
+                       "payload": base64.b64encode((stage / "recipe.json").read_bytes()).decode(),
+                       "maintenanceProgram": base64.b64encode((stage / "maintenance.pyz").read_bytes()).decode()}
+            args[args.index("--out") + 1].write_bytes(catalog.dump({"release": release}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plans = root / "plans"
+            history = root / "releases" / tool
+            public = root / "release.pub"
+
+            def discover():
+                with patch.object(catalog, "ROOT", root), patch.object(catalog, "resolve", return_value=approved):
+                    return catalog.discover(plans, [tool])
+
+            with patch.object(catalog, "maintenance_program", return_value=program) as build, \
+                    patch.object(catalog, "check") as verify, patch.object(catalog.subprocess, "run", side_effect=sign):
+                self.assertEqual(discover(), [tool])
+                catalog.publish("center", "test-key", public, plans, root)
+                first = history / (version + "+pto.1.json")
+                original = first.read_bytes()
+                self.assertEqual(discover(), [])
+                catalog.publish("center", None, public, plans, root)
+                build.return_value = program + b"changed"
+                with self.assertRaisesRegex(ValueError, "differs from the tested"):
+                    catalog.publish("center", "test-key", public, plans, root)
+                self.assertEqual(discover(), [tool])
+                second = history / (version + "+pto.2.json")
+                self.assertEqual(catalog.load(plans / "packages.json")["tools"][tool], {version: second.stem})
+                catalog.publish("center", "test-key", public, plans, root)
+                self.assertEqual(first.read_bytes(), original)
+                self.assertEqual((root / "catalog/fish.json").read_bytes(), second.read_bytes())
+                self.assertEqual(discover(), [])
+                verify.reset_mock()
+                catalog.publish("center", None, public, plans, root)
+                self.assertEqual([args[2] for args, _ in verify.call_args_list], [first, second])
+                verify.side_effect = subprocess.CalledProcessError(1, "verify")
+                with self.assertRaises(subprocess.CalledProcessError):
+                    catalog.publish("center", None, public, plans, root)
+                verify.side_effect = None
+                # Moving on to an upstream release must also verify the catalog being replaced.
+                current = root / "catalog/fish.json"
+                current.write_bytes(second.read_bytes() + b"\n")
+                approved = recipe(tool, "v2.0.0")
+                self.assertEqual(discover(), [tool])
+                with self.assertRaisesRegex(ValueError, "published records differ"):
+                    catalog.publish("center", "test-key", public, plans, root)
+                current.write_bytes(second.read_bytes())
+                approved = recipe(tool, version)
+                self.assertEqual(discover(), [])
+                # Even a signed historical revision cannot change immutable upstream inputs.
+                bad = catalog.load(first)
+                bad["release"]["payload"] = base64.b64encode(b"{}").decode()
+                first.write_bytes(catalog.dump(bad))
+                with self.assertRaisesRegex(ValueError, "immutable registry inputs"):
+                    catalog.publish("center", None, public, plans, root)
+
+    def test_numeric_revision_order_and_changed_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            history = Path(tmp)
+            code = b"new program"
+            digest = hashlib.sha256(code).hexdigest()
+            for n in (2, 10):
+                version = f"v1.0.0+pto.{n}"
+                data = base64.b64encode(code if n == 2 else b"previous program").decode()
+                (history / (version + ".json")).write_bytes(catalog.dump(
+                    {"release": {"version": version, "maintenanceProgram": data}}))
+            self.assertEqual(catalog.select_package(history, "v1.0.0", digest), "v1.0.0+pto.11")
+            (history / "v1.0.0+pto.01.json").touch()
+            with self.assertRaisesRegex(ValueError, "invalid package revision"):
+                catalog.select_package(history, "v1.0.0", digest)
 
     def test_installer_index_and_versions(self):
         rows = []

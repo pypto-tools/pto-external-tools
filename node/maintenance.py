@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Fixed native-maintenance entrypoint for pto-executor systemd units."""
+"""Apply a verified external-tool recipe to a root-owned installation."""
 import ctypes
 import fcntl
 import json
@@ -104,24 +104,33 @@ def apply(tool, action, version, recipe, prefix=PREFIX, other_bin=Path("/usr/bin
         os.close(fd)
 
 
-def main(args):
-    if len(args) != 3 or os.geteuid() != 0:
-        raise ValueError("需要执行器指定工具、动作和任务 ID")
-    tool, action, task_id = args
-    if tool not in TOOLS or action not in WRITES or not re.fullmatch("[0-9a-f]{64}", task_id):
-        raise ValueError("无效的维护单元实例")
-    request = Path("/var/lib/pto-executor/requests") / task_id
+def run_request(request, expected=None):
+    if os.geteuid() != 0:
+        raise ValueError("需要 root 执行器")
     for path in (PREFIX, request):
         for parent in [*reversed(path.parents), path]:
             directory(parent)
     task = json.loads((request / "task.json").read_bytes())
-    if (task.get("tool"), task.get("action"), task.get("taskId"), task.get("requiresExecutor")) != (tool, action, task_id, True):
-        raise ValueError("维护单元与已授权任务不一致")
+    tool, action, task_id = task.get("tool"), task.get("action"), task.get("taskId")
+    if (tool not in TOOLS or action not in WRITES or task_id != request.name
+            or not re.fullmatch("[0-9a-f]{64}", request.name) or task.get("requiresExecutor") is not True
+            or expected is not None and (tool, action, task_id) != expected):
+        raise ValueError("维护程序与已授权任务不一致")
     if task.get("params") or task.get("values"):
         raise ValueError("外部 CLI 维护动作不接受自定义参数")
     recipe = json.loads((request / "payload").read_bytes())
     apply(tool, action, task["targetVersion"], recipe)
     print(f"{tool} {action} {task['targetVersion']} 已核实")
+
+
+def run_signed():
+    run_request(Path.cwd())
+
+
+def main(args):
+    if len(args) != 3 or not re.fullmatch("[0-9a-f]{64}", args[2]):
+        raise ValueError("需要执行器指定工具、动作和任务 ID")
+    run_request(Path("/var/lib/pto-executor/requests") / args[2], tuple(args))
 
 
 if __name__ == "__main__":

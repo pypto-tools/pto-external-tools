@@ -11,6 +11,8 @@ on:
     outputs:
       changed:
         value: ${{ jobs.prepare.outputs.changed }}
+      platform_version:
+        value: ${{ jobs.prepare.outputs.platform_version }}
 
 permissions:
   contents: read
@@ -21,11 +23,19 @@ jobs:
     outputs:
       changed: ${{ steps.plan.outputs.changed }}
       tools: ${{ steps.plan.outputs.tools }}
+      platform_version: ${{ steps.platform.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - run: python3 -B -m unittest discover -s tests -p 'test_*.py'
+      - id: platform
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(gh api repos/pypto-tools/pto-center/releases/latest --jq .tag_name)
+          [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - id: plan
         env:
           REFRESH_INPUTS: ${{ inputs.refresh_inputs }}
@@ -54,7 +64,9 @@ jobs:
         with:
           name: tested-inputs
           path: ${{ runner.temp }}/plans
-      - run: bash scripts/fetch-platform.sh "$RUNNER_TEMP/platform"
+      - run: bash scripts/fetch-platform.sh "$RUNNER_TEMP/platform" "$PTO_PLATFORM_VERSION"
+        env:
+          PTO_PLATFORM_VERSION: ${{ needs.prepare.outputs.platform_version }}
       - name: Run the signed bundle through Center, Agent and systemd
         env:
           PTO_TOOL: ${{ matrix.tool }}

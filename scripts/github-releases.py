@@ -1,6 +1,7 @@
 """Attach each immutable signed package to its own tool-version GitHub Release."""
 import argparse
 import filecmp
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import shutil
 import subprocess
 import tempfile
 
-from catalog import load, numbers, planned_tools
+from catalog import archived_program_digest, load, maintenance_program, planned_tools, planned_versions, stored_recipe
 
 
 def gh(*args, check=True):
@@ -20,13 +21,17 @@ def publish(root, plans):
     if os.environ.get("GITHUB_REPOSITORY") != "pypto-tools/pto-external-tools" or os.environ.get("GITHUB_REF") != "refs/heads/main":
         raise ValueError("formal tool releases run only on the repository's main branch")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    program_digest = hashlib.sha256(maintenance_program()).hexdigest()
     for tool in planned_tools(plans):
-        for recipe in load(plans / (tool + ".json")):
-            version = recipe["version"]
-            numbers(version)
+        recipes = load(plans / (tool + ".json"))
+        versions = planned_versions(plans, tool, recipes, program_digest)
+        for recipe in recipes:
+            version = versions[recipe["version"]]
             tag = f"{tool}-{version}"
-            asset = tag + ".json"
+            asset = tag.replace("+", "-") + ".json"
             source = root / "releases" / tool / (version + ".json")
+            if archived_program_digest(source) != program_digest or stored_recipe(source) != recipe:
+                raise ValueError(f"release attachment differs from the tested inputs: {tag}")
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / asset
                 info = gh("view", tag, "--json", "assets,isDraft,tagName", check=False)

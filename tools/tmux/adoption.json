@@ -1,0 +1,5 @@
+{
+  "provider": "binary",
+  "rpm": "migrate",
+  "idleProcess": "tmux"
+}

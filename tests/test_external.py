@@ -64,12 +64,17 @@ def fake_tree(tool, approved, arch, dest):
 
 
 class AdapterTest(unittest.TestCase):
-    def test_manifests_have_exactly_the_four_actions(self):
-        for tool in adapter.TOOLS:
+    def test_manifest_actions_and_adoption_policy(self):
+        for tool in catalog.TOOLS:
             m = catalog.load(ROOT / "tools" / tool / "pto-tool.json")
             self.assertEqual(m["id"], tool)
-            self.assertEqual(m["capabilities"], ["probe", "update", "install", "rollback"])
-            self.assertEqual(m["systemActions"], dict.fromkeys(adapter.WRITES, "signed-maintenance"))
+            self.assertCountEqual(m["capabilities"], ["probe", "update", "install", "rollback"])
+            expected = dict.fromkeys(adapter.WRITES, "signed-maintenance")
+            if catalog.adoption_policy(tool):
+                expected["custom.adopt"] = "signed-maintenance"
+                self.assertEqual([(a["id"], a["effect"], a["supportsBatch"]) for a in m["actions"]],
+                                 [("custom.adopt-check", "read", True), ("custom.adopt", "change", True)])
+            self.assertEqual(m["systemActions"], expected)
             self.assertEqual(m["maintenanceProgram"], "maintenance.pyz")
 
     def test_direction_and_preflight(self):
@@ -136,7 +141,7 @@ class AdapterTest(unittest.TestCase):
     def test_refresh_scope_and_changed_matrix(self):
         self.assertEqual(set(catalog.selected_tools("schedule", {})), {"codex-cli", "claude-code", "antigravity"})
         self.assertEqual(catalog.selected_tools("workflow_dispatch", {"fish": True, "tmux": True}), ["fish", "tmux"])
-        self.assertEqual(catalog.selected_tools("workflow_dispatch", {"all": True}), list(adapter.TOOLS))
+        self.assertEqual(catalog.selected_tools("workflow_dispatch", {"all": True}), list(catalog.TOOLS))
         with self.assertRaises(ValueError):
             catalog.selected_tools("workflow_dispatch", {})
         with tempfile.TemporaryDirectory() as tmp:

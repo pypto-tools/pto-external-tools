@@ -165,7 +165,7 @@ def exercise(args):
     os.umask(0o022)
     tool = args.tool
     recipes = catalog.load(args.plans / (tool + ".json"))
-    program = catalog.maintenance_program()
+    program = catalog.maintenance_program(tool)
     program_digest = hashlib.sha256(program).hexdigest()
     packages = catalog.planned_versions(args.plans, tool, recipes, program_digest)
     with tempfile.TemporaryDirectory() as tmp:

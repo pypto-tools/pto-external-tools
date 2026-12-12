@@ -13,7 +13,12 @@
     "install",
     "rollback"
   ],
+  "actions": [
+    {"id": "custom.adopt-check", "title": "接管检查", "effect": "read", "supportsBatch": true},
+    {"id": "custom.adopt", "title": "接管并迁移", "effect": "change", "supportsBatch": true}
+  ],
   "systemActions": {
+    "custom.adopt": "signed-maintenance",
     "install": "signed-maintenance",
     "update": "signed-maintenance",
     "rollback": "signed-maintenance"

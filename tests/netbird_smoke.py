@@ -28,11 +28,9 @@ def verify_asset(archive, recipe, work):
     # Extract just the named member to stdout. Never execute RPM scripts,
     # install a service, create a network interface or join a network here.
     binary = work / "netbird"
-    with binary.open("xb") as output, subprocess.Popen(["rpm2cpio", archive], stdout=subprocess.PIPE) as source:
-        subprocess.run(["cpio", "-i", "--to-stdout", "--quiet", "/usr/bin/netbird", "./usr/bin/netbird"],
-                       stdin=source.stdout, stdout=output, check=True, timeout=90)
-        if source.wait(timeout=10):
-            raise ValueError("invalid RPM payload")
+    with binary.open("xb") as output:
+        subprocess.run(["bsdtar", "-xOf", archive, "/usr/bin/netbird"],
+                       stdin=subprocess.DEVNULL, stdout=output, check=True, timeout=90)
     if rpm.file_digest(binary) != package.digest:
         raise ValueError("RPM executable digest mismatch")
     binary.chmod(0o700)

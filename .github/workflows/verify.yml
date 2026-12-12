@@ -76,5 +76,5 @@ jobs:
         if: matrix.tool == 'netbird'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y rpm rpm2cpio cpio
+          sudo apt-get install -y rpm libarchive-tools
           /usr/bin/python3 -EB tests/netbird_smoke.py "$RUNNER_TEMP/platform/bin/pto-center" "$RUNNER_TEMP/plans"

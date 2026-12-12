@@ -34,6 +34,10 @@ on:
         description: miniconda
         type: boolean
         default: false
+      netbird:
+        description: NetBird 官方 RPM
+        type: boolean
+        default: false
       version:
         description: 上游版本（可选，限单个工具，留空检查最新版）
         type: string

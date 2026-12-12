@@ -1,0 +1,21 @@
+{
+  "apiVersion": "pto-center/v1",
+  "id": "netbird",
+  "source": {
+    "type": "git",
+    "repository": "pypto-tools/pto-external-tools"
+  },
+  "adapter": "adapter.py",
+  "maintenanceProgram": "maintenance.pyz",
+  "capabilities": ["probe", "install", "update", "rollback"],
+  "actions": [
+    {"id": "custom.adopt-check", "title": "接管检查", "effect": "read", "supportsBatch": true},
+    {"id": "custom.adopt", "title": "原地接管", "effect": "change", "supportsBatch": true}
+  ],
+  "systemActions": {
+    "custom.adopt": "signed-maintenance",
+    "install": "signed-maintenance",
+    "update": "signed-maintenance",
+    "rollback": "signed-maintenance"
+  }
+}

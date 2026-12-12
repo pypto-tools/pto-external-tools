@@ -9,12 +9,13 @@
 | `antigravity` | Google Antigravity CLI 平台清单 | 每 6 小时 | `agy --version` |
 | `fish` | GitHub `fish-shell/fish-shell` | 手动 | `fish --version` |
 | `tmux` | GitHub `tmux/tmux-builds` 官方静态包 | 手动 | `tmux -V` |
+| `netbird` | GitHub `netbirdio/netbird` 官方 Linux RPM | 手动 | `netbird version` 和 `netbird status --json` |
 | `herdr` | GitHub `herdrdev/herdr` | 手动 | `herdr --version` |
 | `miniconda` | Anaconda 的 Miniconda3 Linux 安装器，Python 3.13 系列 | 手动 | `conda --version` 及安装器构建记录 |
 
 ## 刷新工具
 
-在 GitHub Actions 打开 **Publish signed external tools → Run workflow**，选择 `main`。可以勾选任意组合，例如同时选 `fish` 和 `tmux`，也可以只勾「刷新全部工具」一次检查七个工具。选择单个工具时可填写上游版本，例如 tmux 的 `3.7c` 或 Miniconda 的 `26.9.4-1`。留空表示检查最新稳定版。Antigravity 的平台清单只提供当前版本，历史回退使用已经归档的清单。
+在 GitHub Actions 打开 **Publish signed external tools → Run workflow**，选择 `main`。可以勾选任意组合，例如同时选 `tmux` 和 `netbird`，也可以勾「刷新全部工具」检查全部八个工具。选择单个工具时可填写上游版本，例如 tmux 的 `3.7c` 或 Miniconda 的 `26.9.4-1`。留空表示检查最新稳定版。Antigravity 的平台清单只提供当前版本，历史回退使用已经归档的清单。
 
 定时任务在北京时间 02:17、08:17、14:17、20:17 检查三个高频工具。首次接入、发现上游新版本或需要补发打包修订时，流水线会运行双架构验证并发布。全量刷新也可以从命令行触发。
 
@@ -42,10 +43,35 @@ gh workflow run publish.yml --ref main -f all=true
 | --- | --- |
 | `probe` | 以低权限读取机器级入口。返回缺失、已安装或无法判断，以及版本与可用动作。 |
 | `install` | 仅在约定的机器级入口缺失时安装。Center 展示环境检查、安装、验证三个阶段。 |
-| `update` | 选择已登记的较高版本，按签名清单校验平台所需文件，检查候选入口，再原子切换软件目录。 |
+| `update` | 选择已登记的较高版本，按签名清单校验平台所需文件，再切换软件目录或执行限定的 DNF 事务。 |
 | `rollback` | 按旧版本签名清单重新下载并校验，用相同方式切换。回退同样需要访问对应上游。 |
 
-原生工具使用 `/usr/local/lib/pto-external-tools/<工具ID>`，通过 `/usr/local/bin` 暴露命令。npm 工具的机器级受管布局是 `/usr/local/lib/node_modules/@scope/package` 和指向它的 `/usr/local/bin/<命令>`。发现其他机器级布局时只提供盘点。各用户的 nvm、个人目录安装和登录凭据由用户自行管理。这里的「运行版本」表示本次新启动的 CLI 实际输出的版本，已打开的交互会话继续运行原有进程。
+原生二进制使用 `/usr/local/lib/pto-external-tools/<工具ID>`，通过 `/usr/local/bin` 暴露命令。npm 工具的机器级受管布局是 `/usr/local/lib/node_modules/@scope/package` 和指向它的 `/usr/local/bin/<命令>`。未明确支持的布局只提供盘点。各用户的 nvm、个人目录安装和登录凭据由用户自行管理。CLI 的「运行版本」表示本次新启动的命令实际输出的版本。NetBird 单独核实守护进程版本。
+
+## 接管已有安装
+
+首批策略见 [tmux](tools/tmux/adoption.json) 和 [NetBird](tools/netbird/adoption.json)。需要先发布支持接管的 Center、Agent、执行器和含两个自定义动作的外部工具包。历史包保留原来的能力。其他六个工具继续使用原维护程序，本次接入不会改变它们的授权指纹。
+
+1. 在 Center 的「工具与配置」选择新包，选一台或多台主机，发布「接管检查」。检查只盘点来源、版本、目录、能力和进程占用。备份下载、可信签名验证和最终的事务检查在执行器内进行。
+2. 逐机核对主机详情工具表。缺少工具可以首次安装。出现多入口、非受信任目录、依赖冲突或未知来源时，先处理具体原因。不会覆盖系统包管理器拥有的文件。
+3. 管理员在同一节点分组批准维护程序指纹和 `custom.adopt` 动作，预览原 RPM 及接管方式，确认后发布。接管、更新、回退的授权相互独立。下发后在「发布记录」看结果。先验证一台非关键节点，尤其是承载管理网络的 NetBird。
+
+### tmux 从 RPM 迁移到受管二进制
+
+例如 openEuler ARM64 上的 `tmux-3.3a-2.oe2303.aarch64` 可选择已登记的 `v3.8.0` 软件版本，点「接管并迁移」。需要 DNF 4、系统 Python 的 `dnf` 模块、`dnf download`、`rpmkeys`、可提供已装版本的仓库与已信任的签名密钥。执行前先检查登录环境和脚本是否使用绝对路径 `/usr/bin/tmux`。脚本需改用新入口，已有 shell 可能需要 `hash -r`。
+
+- Agent 统计全机可见的 tmux 服务端和客户端，包括已经分离的会话。存在占用时自动等待，执行器切换前也会复查。不会断开会话、结束进程或读取用户会话内容。「发布记录」可取消等待。空闲后自动继续，等待不需要重复发布。
+- 执行器先下载并核验精确匹配的原版 RPM，将其保存在 `/var/lib/pto-external-tools/backups/`，再验证上游包摘要及候选程序版本。模拟卸载和真实事务都必须只涉及该工具。普通 DNF 更新将单项排除 `tmux`。
+- 原 RPM 由 DNF 移除，再创建 `/usr/local/bin/tmux` 指向 `/usr/local/lib/pto-external-tools/tmux/bin/tmux`。管理版本通过只读盘点确认。新的维护程序记录二进制摘要，后续更新和回退也会检查占用。正式切换发生异常时尝试恢复原 RPM 和本次修改的 DNF 设置。
+- 成功迁移后的「回退版本」在已登记的 PTO 软件版本间切换。恢复系统发行版的安装布局需要单独的退出管理操作，目前没有自动退出按钮。
+
+### NetBird 客户端原地接管
+
+只支持由 NetBird 官方 RPM 提供的 `/usr/bin/netbird`，需要 DNF 4 和 systemd。现有 `netbird-0.75.0-1.aarch64` 可以用携带较新版本的签名包执行「原地接管」。该动作核实 RPM 和程序、守护进程版本、管理连接，在 `/var/lib/pto-external-tools/netbird.json` 保存受管记录，保留当前版本、登录和服务。只在 `/etc/dnf/dnf.conf` 的 `[main]` 段添加此包的排除项。新装不收集或下发 NetBird 登录凭据。
+
+更新或回退需要另行选择已登记的版本。执行器先在本地准备原版 RPM 和目标 RPM，核对官方来源、架构、摘要和系统信任的 RPM 签名。只允许一个包的本地事务，不能引入其他依赖变更。升级可能重启管理网络，请备好独立登录通道。更新后限时核对服务、守护进程版本和管理连接，失败时使用本地备份尝试恢复。首次安装仅要求服务及版本可用。生产环境先完成节点自己的入网和信任配置。
+
+两个策略均保留其他软件包的 DNF 更新。单项排除约束常规 DNF 操作，管理员仍可手动绕过。发现原安装变化、排除项被移除或包内容异常时重新盘点。出现「待核对」时用独立登录通道核实安装、服务、备份和 `pto-executor.service` 日志。不能保证在掉电、磁盘故障或软件包脚本损坏时自动恢复。
 
 ## 发布与添加工具
 
@@ -56,6 +82,7 @@ tmux 的目录版本以第三段表示上游字母后缀，例如 `3.8` 对应 `
 - 发布私钥保存在本仓库的 GitHub `release` 环境，公钥在 `publisher/release.pub`。同一仓库新增工具时，管理员仍要在 Center 明确登记该工具并授权。
 - 轮换前，在每个 Center 登记需要保留用来回退的版本。把旧公钥存为 `publisher/retired-<指纹>.pub` 供发布流水线复核历史文件。逐个为工具登记新公钥，同时替换仓库的 `publisher/release.pub` 和 GitHub 环境 Secret，再为新的工具版本发包。Center 继续用原签名验证此前已登记的版本。
 - 每个工具的 Center 声明在 `tools/<id>/pto-tool.json`。系统级入口、允许的平台包和安装布局在 `node/adapter.py`、`node/packages.py` 和 `node/native.py` 中。增加工具时明确其官方来源、固定版本格式、预检、验证和回退行为，并配置刷新策略和手动入口。
+- 要支持接管，在工具目录增加 `adoption.json`、配对的 `custom.adopt-check` 和 `custom.adopt` 动作。策略只接受代码支持的来源与迁移方式，不接受任意安装命令。`node/adoption.py` 负责只读判断，`node/managed_maintenance.py` 执行签名变更，`node/rpm_provider.py` 核实系统包，`node/netbird.py` 提供官方双架构 RPM 的 `format: 3` 输入和守护进程验收。新策略需分别验证原安装、目标入口、占用、失败恢复和权限，不要把任意 RPM 当作可移除的 CLI。
 - `scripts/catalog.py discover` 生成带工具 ID、目录版本和摘要的输入。npm 使用原有的 `format: 1`，原生工具的 `format: 2` 同时记录上游版本和两个架构的下载地址。发布器把该输入作为 PTO 签名包的 payload，与维护程序一起签名。上游更换分发格式或已发布版本的内容时，流水线会报错，原目录保持可用。
 
 ## 开发验证
@@ -67,4 +94,6 @@ python3 -B tests/native_smoke.py /tmp/pto-external-plans codex-cli
 python3 -B tests/native_smoke.py /tmp/pto-external-plans claude-code
 ```
 
-本地冒烟测试以普通用户在临时前缀安装并读取真实版本。CI 的 `tests/systemd_smoke.py` 在一次性虚拟机启动真实的 Center、Agent 和执行器，对该工具的一份维护代码只审批一次。存在已归档的上一个软件版本时，还会执行更新和回退，核对 Center 收到的安装阶段和实际运行版本。
+本地 CLI 冒烟测试以普通用户在临时前缀安装并读取真实版本。CI 的 `tests/systemd_smoke.py` 在一次性虚拟机启动真实的 Center、Agent 和执行器，对该工具的一份维护代码只审批一次。存在已归档的上一个软件版本时，还会执行更新和回退，核对 Center 收到的安装阶段和实际运行版本。
+
+NetBird 在两个架构上使用 `tests/netbird_smoke.py`，以临时密钥打包并由 Center 验证，检查真实 RPM 元数据、文件摘要和 CLI 版本。该测试不会安装 VPN 或改变 runner 网络。单元测试在临时目录用模拟 DNF 事务、会话和守护进程验证接管与恢复。真实服务重启、RPM 密钥信任和重连需在有备用通道的试点节点验证。

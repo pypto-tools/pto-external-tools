@@ -1,0 +1,4 @@
+{
+  "provider": "dnf",
+  "rpm": "adopt"
+}

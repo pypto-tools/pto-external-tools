@@ -16,8 +16,23 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "node"))
-from adapter import NPM_TOOLS, TOOLS, WRITES, numbers
-from packages import resolve, validate
+from adapter import NPM_TOOLS, TOOLS as CLI_TOOLS, WRITES, numbers
+import adoption
+import netbird
+import packages as upstream
+
+TOOLS = (*CLI_TOOLS, "netbird")
+
+
+def resolve(tool, target):
+    return netbird.resolve(target) if tool == "netbird" else upstream.resolve(tool, target)
+
+
+def validate(recipe, tool, version):
+    if tool == "netbird":
+        netbird.validate(recipe, version)
+    else:
+        upstream.validate(recipe, tool, version)
 
 FREQUENT = ("codex-cli", "claude-code", "antigravity")
 BASELINES = {"codex-cli": "v0.171.0", "claude-code": "v2.1.197"}
@@ -80,16 +95,44 @@ def historical_recipe(tool, version):
     return resolve(tool, version)
 
 
-def maintenance_program():
+def adoption_policy(tool):
+    path = ROOT / "tools" / tool / "adoption.json"
+    if not path.exists():
+        return None
+    policy = load(path)
+    adoption.validate_policy(tool, policy)
+    return policy
+
+
+def executable(files, start):
     # Keep the executable reproducible across runner architectures and dates.
     stream = io.BytesIO()
     stream.write(b"#!/usr/bin/python3 -IB\n")
     with zipfile.ZipFile(stream, "w") as archive:
-        for name in ("adapter.py", "packages.py", "native.py", "maintenance.py"):
+        for name in files:
             archive.writestr(zipfile.ZipInfo(name), (ROOT / "node" / name).read_bytes())
-        archive.writestr(zipfile.ZipInfo("__main__.py"),
-                         b"from maintenance import run_signed\nrun_signed()\n")
+        archive.writestr(zipfile.ZipInfo("__main__.py"), start.encode())
     return stream.getvalue()
+
+
+def managed_program(tool, policy, *, root):
+    files = ["adapter.py", "adoption.py", "rpm_provider.py", "native.py"]
+    if tool == "netbird":
+        files.append("netbird.py")
+    if root:
+        files.extend(["packages.py", "maintenance.py", "managed_maintenance.py"])
+    module, name = ("managed_maintenance", "run_signed") if root else ("adoption", "main")
+    start = f"from {module} import {name}\n{name}({tool!r}, {dict(sorted(policy.items()))!r})\n"
+    return executable(files, start)
+
+
+def maintenance_program(tool=""):
+    # Tools without an adoption policy retain their existing approved bytes.
+    policy = adoption_policy(tool) if tool else None
+    if policy:
+        return managed_program(tool, policy, root=True)
+    return executable(("adapter.py", "packages.py", "native.py", "maintenance.py"),
+                      "from maintenance import run_signed\nrun_signed()\n")
 
 
 def selected_tools(event, inputs):
@@ -112,7 +155,7 @@ def planned_tools(plans):
 
 def planned_versions(plans, tool, recipes, program_digest):
     packages = load(plans / "packages.json")
-    if packages["maintenanceDigest"] != program_digest:
+    if packages["maintenanceDigests"][tool] != program_digest:
         raise ValueError("maintenance program differs from the tested release plan")
     versions = packages["tools"][tool]
     if not versions or sorted(versions, key=numbers) != [r["version"] for r in recipes]:
@@ -125,11 +168,13 @@ def planned_versions(plans, tool, recipes, program_digest):
 def discover(out, tools, target="latest"):
     out.mkdir(parents=True, exist_ok=True)
     changed = []
-    program_digest = hashlib.sha256(maintenance_program()).hexdigest()
+    digests = {}
     packages = {}
     if target != "latest" and len(tools) != 1:
         raise ValueError("指定版本时请选择一个工具")
     for tool in tools:
+        program_digest = hashlib.sha256(maintenance_program(tool)).hexdigest()
+        digests[tool] = program_digest
         current = ROOT / "catalog" / (tool + ".json")
         requested = target
         if target != "latest" and tool in NPM_TOOLS:
@@ -155,7 +200,7 @@ def discover(out, tools, target="latest"):
             changed.append(tool)
         (out / (tool + ".json")).write_bytes(dump([recipes[v] for v in sorted(recipes, key=numbers)]))
         print(tool, ", ".join(packages[tool][v] for v in sorted(recipes, key=numbers)))
-    (out / "packages.json").write_bytes(dump({"maintenanceDigest": program_digest, "tools": packages}))
+    (out / "packages.json").write_bytes(dump({"maintenanceDigests": digests, "tools": packages}))
     (out / "selection.json").write_bytes(dump(tools))
     return changed
 
@@ -205,7 +250,13 @@ def pack(cli, key, public_key, dest, recipe, tool, program, previous_keys=()):
         manifest = load(ROOT / "tools" / tool / "pto-tool.json")
         manifest["softwareVersion"] = recipe["version"]
         (stage / "pto-tool.json").write_bytes(dump(manifest))
-        shutil.copyfile(ROOT / "node/adapter.py", stage / "adapter.py")
+        policy = adoption_policy(tool)
+        if policy:
+            if manifest["systemActions"].get(adoption.ADOPT) != "signed-maintenance":
+                raise ValueError("adoption must use signed maintenance")
+            (stage / "adapter.py").write_bytes(managed_program(tool, policy, root=False))
+        else:
+            shutil.copyfile(ROOT / "node/adapter.py", stage / "adapter.py")
         (stage / "maintenance.pyz").write_bytes(program)
         (stage / "recipe.json").write_bytes(dump(recipe))
         signed = work / "signed.json"
@@ -217,9 +268,9 @@ def pack(cli, key, public_key, dest, recipe, tool, program, previous_keys=()):
 
 def publish(cli, key, public_key, plans, out):
     previous_keys = sorted(public_key.parent.glob("retired-*.pub"))
-    program = maintenance_program()
-    program_digest = hashlib.sha256(program).hexdigest()
     for tool in planned_tools(plans):
+        program = maintenance_program(tool)
+        program_digest = hashlib.sha256(program).hexdigest()
         recipes = load(plans / (tool + ".json"))
         versions = planned_versions(plans, tool, recipes, program_digest)
         current = out / "catalog" / (tool + ".json")

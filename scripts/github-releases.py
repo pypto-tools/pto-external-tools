@@ -21,8 +21,8 @@ def publish(root, plans):
     if os.environ.get("GITHUB_REPOSITORY") != "pypto-tools/pto-external-tools" or os.environ.get("GITHUB_REF") != "refs/heads/main":
         raise ValueError("formal tool releases run only on the repository's main branch")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    program_digest = hashlib.sha256(maintenance_program()).hexdigest()
     for tool in planned_tools(plans):
+        program_digest = hashlib.sha256(maintenance_program(tool)).hexdigest()
         recipes = load(plans / (tool + ".json"))
         versions = planned_versions(plans, tool, recipes, program_digest)
         for recipe in recipes:

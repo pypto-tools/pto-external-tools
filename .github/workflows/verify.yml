@@ -68,6 +68,13 @@ jobs:
         env:
           PTO_PLATFORM_VERSION: ${{ needs.prepare.outputs.platform_version }}
       - name: Run the signed bundle through Center, Agent and systemd
+        if: matrix.tool != 'netbird'
         env:
           PTO_TOOL: ${{ matrix.tool }}
         run: sudo env PTO_DISPOSABLE_ACTIONS_VM=1 /usr/bin/python3 -EB tests/systemd_smoke.py "$RUNNER_TEMP/platform" "$RUNNER_TEMP/plans" "$PTO_TOOL"
+      - name: Verify the signed NetBird bundle and native RPM without changing runner networking
+        if: matrix.tool == 'netbird'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y rpm rpm2cpio cpio
+          /usr/bin/python3 -EB tests/netbird_smoke.py "$RUNNER_TEMP/platform/bin/pto-center" "$RUNNER_TEMP/plans"

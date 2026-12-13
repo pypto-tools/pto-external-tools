@@ -1,5 +1,6 @@
 """Root-only, signed lifecycle for verified RPMs and PTO-managed binaries."""
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
+import errno
 import fcntl
 import json
 import os
@@ -17,26 +18,57 @@ import rpm_provider as rpm
 
 
 class RecoveryNeeded(Exception):
-    """The previous package could not be verified after a failed operation."""
+    """Recovery of a package or its management state could not be verified."""
 
 
-def atomic_write(path, data, mode=0o644, expected=None):
+def file_contents(path):
+    if not adapter.exists(path):
+        return None
+    rpm.trusted_file(path)
+    return path.read_bytes()
+
+
+def atomic_write(path, data, expected):
     with tempfile.TemporaryDirectory(dir=path.parent) as directory:
         tmp = Path(directory) / "new"
         with tmp.open("xb") as f:
             f.write(data)
             f.flush()
-            os.fchmod(f.fileno(), mode)
+            os.fchmod(f.fileno(), 0o644)
             if path.exists():
                 rpm.trusted_file(path)
                 original = path.stat()
                 os.fchown(f.fileno(), original.st_uid, original.st_gid)
                 shutil.copystat(path, tmp, follow_symlinks=False)
             os.fsync(f.fileno())
-        if expected is not None and path.read_bytes() != expected:
-            raise ValueError("DNF 配置已变化，请重新检查")
+        if file_contents(path) != expected:
+            raise ValueError(f"{path} 已变化，请重新检查")
         os.replace(tmp, path)
         maintenance.sync_dir(path.parent)
+
+
+@contextmanager
+def reversible_write(path, original, desired):
+    """Undo only our own replacement, including a failure in directory fsync."""
+    if original == desired:
+        yield
+        return
+    try:
+        atomic_write(path, desired, original)
+        yield
+    except Exception:
+        try:
+            if file_contents(path) == desired:
+                if original is None:
+                    path.unlink()
+                    maintenance.sync_dir(path.parent)
+                else:
+                    atomic_write(path, original, desired)
+            if file_contents(path) != original:
+                raise ValueError("文件内容已变化")
+        except Exception as recovery:
+            raise RecoveryNeeded(f"无法核实文件已恢复，请核对 {path}") from recovery
+        raise
 
 
 def ensure_directory(path, mode=0o755):
@@ -50,16 +82,19 @@ def ensure_directory(path, mode=0o755):
         raise ValueError(f"回退目录需要私有权限：{path}")
 
 
-def save_backup(package):
+def save_backup(package, source=None):
     folder = rpm.STATE / "backups"
     ensure_directory(folder, 0o700)
     dest = folder / (package.identity + ".rpm")
     if not adapter.exists(dest):
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
-            result = rpm.command("/usr/bin/dnf", "-q", "--disableexcludes=main", "download",
-                                 "--destdir=" + tmp, package.identity, timeout=300)
-            if result.returncode:
-                raise ValueError(f"无法下载 {package.identity} 回退包，请核对仓库和 dnf download 插件")
+            if source is not None:
+                shutil.copyfile(source, Path(tmp) / "candidate.rpm")
+            else:
+                result = rpm.command("/usr/bin/dnf", "-q", "--disableexcludes=main", "download",
+                                     "--destdir=" + tmp, package.identity, timeout=300)
+                if result.returncode:
+                    raise ValueError(f"无法下载 {package.identity} 回退包，请核对仓库和 dnf download 插件")
             files = list(Path(tmp).glob("*.rpm"))
             if len(files) != 1 or rpm.verified_archive(package.name, files[0]) != package:
                 raise ValueError("回退包与原安装的版本、签名或程序摘要不符")
@@ -68,7 +103,8 @@ def save_backup(package):
                 os.fsync(f.fileno())
             os.rename(files[0], dest)
             maintenance.sync_dir(folder)
-    if rpm.verified_archive(package.name, dest) != package:
+    if (rpm.verified_archive(package.name, dest) != package
+            or source is not None and rpm.file_digest(dest) != rpm.file_digest(source)):
         raise ValueError("已保存的回退包与当前系统 RPM 不一致")
     return dest
 
@@ -113,17 +149,21 @@ def transaction(tool, current, target, archive, before_write=None):
 
 
 def restore_rpm(tool, old, backup, candidate=None):
-    entry = rpm.SYSTEM_BIN / tool
-    current = rpm.package_info(tool) if adapter.exists(entry) else None
+    def installed():
+        if adapter.exists(rpm.SYSTEM_BIN / tool):
+            return rpm.package_info(tool)
+        if not rpm.package_absent(tool):
+            raise RecoveryNeeded(f"{tool} 入口缺失但无法确认 RPM 已移除")
+        return None
+
+    current = installed()
     if current == old:
         return
     if current and current != candidate:
         raise RecoveryNeeded("恢复时发现其他来源的安装，请核对本机")
     transaction(tool, current, old, backup)
-    if old and rpm.package_info(tool) != old:
-        raise RecoveryNeeded("未能恢复原 RPM")
-    if not old and adapter.exists(entry):
-        raise RecoveryNeeded("未能撤销新装的 RPM")
+    if installed() != old:
+        raise RecoveryNeeded("未能恢复原 RPM 状态")
 
 
 def check_source(tool, policy, before):
@@ -172,6 +212,23 @@ def apply_binary(tool, policy, task, recipe, before):
             switch_binary(tool, policy, before, version, staged, existing, old, backup)
 
 
+@contextmanager
+def block_launches(executable):
+    # On Linux an executable cannot be opened for writing while running, and
+    # execve cannot launch it while this descriptor is open. Never truncate or
+    # write to the file. An existing user wins the race and defers maintenance.
+    try:
+        fd = os.open(executable, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError as error:
+        if error.errno == errno.ETXTBSY:
+            raise adoption.Busy(f"{executable.name} 正在使用，等待空闲") from error
+        raise
+    try:
+        yield
+    finally:
+        os.close(fd)
+
+
 def switch_binary(tool, policy, before, version, staged, existing, old, backup):
     slot, entry, relative = adapter.paths(tool, adapter.PREFIX)
     switched = linked = started = False
@@ -179,24 +236,28 @@ def switch_binary(tool, policy, before, version, staged, existing, old, backup):
     def confirm_source():
         nonlocal started
         check_source(tool, policy, before)
+        guard.enter_context(block_launches(rpm.SYSTEM_BIN / tool))
+        adoption.require_idle(policy)
         started = True
 
     try:
         if old:
-            transaction(tool, old, None, None, confirm_source)
-            if adapter.exists(rpm.SYSTEM_BIN / tool):
-                raise ValueError("原系统入口未移除")
-        # A user may have started a session while DNF held its lock.
-        adoption.require_idle(policy)
+            with ExitStack() as guard:
+                transaction(tool, old, None, None, confirm_source)
+            if adapter.exists(rpm.SYSTEM_BIN / tool) or not rpm.package_absent(tool):
+                raise ValueError("无法确认原 RPM 和系统入口已移除")
         if existing:
             maintenance.directory(slot)
-            maintenance.exchange(staged, slot)
+            with block_launches(slot / relative):
+                adoption.require_idle(policy)
+                maintenance.exchange(staged, slot)
+                switched = True
         else:
+            adoption.require_idle(policy)
             if adapter.exists(slot) or adapter.exists(entry):
                 raise ValueError("目标路径已被占用")
             os.rename(staged, slot)
-        switched = True
-        if not existing:
+            switched = True
             entry.symlink_to(os.path.relpath(slot / relative, entry.parent))
             linked = True
             maintenance.sync_dir(entry.parent)
@@ -208,16 +269,19 @@ def switch_binary(tool, policy, before, version, staged, existing, old, backup):
     except Exception as error:
         if started or switched:
             try:
-                if linked:
-                    if not adapter.npm_bin_link(entry, slot, relative):
-                        raise RecoveryNeeded("修复期间出现未知入口")
-                    entry.unlink()
-                    maintenance.sync_dir(entry.parent)
                 if switched:
-                    if existing:
-                        maintenance.exchange(staged, slot)
-                    else:
-                        os.rename(slot, staged)
+                    # A user may already be running the newly published binary.
+                    # Never silently revert the entry underneath that session.
+                    with block_launches(slot / relative):
+                        if linked:
+                            if not adapter.npm_bin_link(entry, slot, relative):
+                                raise RecoveryNeeded("修复期间出现未知入口")
+                            entry.unlink()
+                            maintenance.sync_dir(entry.parent)
+                        if existing:
+                            maintenance.exchange(staged, slot)
+                        else:
+                            os.rename(slot, staged)
                     maintenance.sync_dir(slot.parent)
                 if started:
                     restore_rpm(tool, old, backup)
@@ -239,17 +303,8 @@ def hold_for_center(tool):
     rpm.trusted_file(config)
     original = config.read_bytes()
     desired = rpm.dnf_exclusion(original.decode(), tool).encode()
-    try:
-        if desired != original:
-            atomic_write(config, desired, expected=original)
+    with reversible_write(config, original, desired):
         yield
-    except Exception:
-        try:
-            if desired != original and config.read_bytes() != original:
-                atomic_write(config, original, expected=desired)
-        except Exception as recovery:
-            raise RecoveryNeeded("DNF 配置无法安全恢复，请核对排除项") from recovery
-        raise
 
 
 def apply_netbird(policy, task, recipe, before):
@@ -270,7 +325,11 @@ def apply_netbird(policy, task, recipe, before):
         if rpm.package_info(tool) != package:
             raise ValueError("NetBird RPM 与验收目标不符")
         marker = {"identity": package.identity, "digest": package.digest, "invocation": invocation}
-        atomic_write(rpm.marker_path(tool), json.dumps(marker).encode())
+        path = rpm.marker_path(tool)
+        desired = json.dumps(marker).encode()
+        with reversible_write(path, file_contents(path), desired):
+            if file_contents(path) != desired:
+                raise ValueError("NetBird 接管记录写入后无法核实")
 
     if task["action"] == adoption.ADOPT:
         check_source(tool, policy, before)
@@ -288,6 +347,8 @@ def apply_netbird(policy, task, recipe, before):
         netbird.verify_vendor(candidate)
         if "v" + candidate.version != task["targetVersion"]:
             raise ValueError("NetBird RPM 版本与发布目标不符")
+        # The next switch must be recoverable without a configured vendor repo.
+        archive = save_backup(candidate, archive)
         started = False
 
         def preflight():
@@ -311,6 +372,8 @@ def apply_netbird(policy, task, recipe, before):
                         confirm(old)
                 except Exception as recovery:
                     raise RecoveryNeeded(f"NetBird 恢复未核实，请检查本机及 {rpm.STATE}/backups") from recovery
+                if isinstance(error, RecoveryNeeded):
+                    raise
                 raise ValueError("NetBird 切换失败，已恢复原安装状态") from error
 
 

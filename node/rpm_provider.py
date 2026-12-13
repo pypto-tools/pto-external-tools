@@ -90,6 +90,11 @@ def marker_path(tool):
     return STATE / (tool + ".json")
 
 
+def package_absent(tool):
+    result = command("/usr/bin/rpm", "-q", "--quiet", tool)
+    return result.returncode == 1 and not result.stderr.strip()
+
+
 def dnf_exclusion(config, tool):
     """Preserve unrelated DNF settings. Reject ambiguous multiline or duplicate options."""
     lines = config.splitlines(keepends=True)
@@ -103,12 +108,21 @@ def dnf_exclusion(config, tool):
         raise ValueError("DNF 中存在多条软件包排除设置，请核对")
     if options:
         i = options[0]
-        value = lines[i].split("=", 1)[1].strip()
-        if any(mark in value for mark in ("#", ";", "\\")) or (i + 1 < end and re.match(r"^\s+\S", lines[i + 1])):
+        line = lines[i]
+        value = line.split("=", 1)[1].strip(" \t\r\n")
+        # libdnf strips an enclosing pair of quotes from the entire list.
+        # Preserve the pair, spacing and line ending when inserting a name.
+        quoted = len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]
+        if quoted:
+            value = value[1:-1]
+        ambiguous = any(c in "#;\\\"'" or (c.isspace() and c != " ") for c in value)
+        if ambiguous or (i + 1 < end and re.match(r"^\s+\S", lines[i + 1])):
             raise ValueError("DNF 排除设置格式复杂，请人工核对")
-        if tool in re.split(r"[,\s]+", value):
+        if tool in re.split(r"[, ]+", value):
             return config
-        lines[i] = lines[i].rstrip() + (" " if value else "") + tool + "\n"
+        pos = len(line.rstrip(" \t\r\n")) - int(quoted)
+        separator = " " if value and not value.endswith((" ", ",")) else ""
+        lines[i] = line[:pos] + separator + tool + line[pos:]
     else:
         if not lines[start - 1].endswith("\n"):
             lines[start - 1] += "\n"

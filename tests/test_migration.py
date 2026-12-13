@@ -1,8 +1,10 @@
 """Run the actual binary switch and the DNF recovery paths on a temporary filesystem."""
 from contextlib import ExitStack
+import errno
 import json
 import os
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -13,6 +15,8 @@ from test_adoption import (TMUX, NETBIRD, OLD, VENDOR, NEW, adapter, adoption,
 from test_external import fake_tree, recipe
 import maintenance
 import native
+
+save_backup = root.save_backup
 
 
 class LifecycleTest(unittest.TestCase):
@@ -37,7 +41,7 @@ class LifecycleTest(unittest.TestCase):
         self.mock(adoption, "check_destinations")
         self.idle = self.mock(adoption, "idle_reason", return_value="")
         self.info = self.mock(rpm, "package_info", side_effect=self.package)
-        self.command = self.mock(rpm, "command", return_value=SimpleNamespace(returncode=0))
+        self.command = self.mock(rpm, "command", side_effect=self.rpm_command, return_value=SimpleNamespace(returncode=0))
         self.backup = self.mock(root, "save_backup", return_value=self.work / "backup.rpm")
         self.archive = self.mock(rpm, "verified_archive", return_value=NEW)
         self.mock(native, "download")
@@ -55,6 +59,11 @@ class LifecycleTest(unittest.TestCase):
     def package(self, tool):
         self.assertEqual(self.current.name, tool)
         return self.current
+
+    def rpm_command(self, *args, **kwargs):
+        if args[:3] == ("/usr/bin/rpm", "-q", "--quiet"):
+            return SimpleNamespace(returncode=int(self.current is None), stderr="")
+        return self.command.return_value
 
     def set_installed(self, package):
         if self.current:
@@ -164,6 +173,55 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(self.current, OLD)
         self.assertEqual(self.config.read_text(), self.orig)
 
+    def test_tmux_launch_is_blocked_at_exchange_and_released_afterward(self):
+        self.tmux(self.tmux_plan())
+        entry = self.prefix / "bin/tmux"
+        exchange = maintenance.exchange
+
+        def compete(a, b):
+            with self.assertRaises(OSError) as error:
+                subprocess.run([entry, "-V"], capture_output=True, check=True)
+            self.assertEqual(error.exception.errno, errno.ETXTBSY)
+            exchange(a, b)
+
+        for action, version in (("rollback", "v3.7.0"), ("update", "v3.8.0")):
+            with patch.object(maintenance, "exchange", side_effect=compete) as switch:
+                self.tmux({"tool": "tmux", "action": action, "targetVersion": version})
+                switch.assert_called_once()
+            self.assertEqual(adapter.observed_version("tmux", entry), version)
+
+    def test_tmux_rpm_entry_is_guarded_until_removal(self):
+        task = self.tmux_plan()
+
+        def compete(tool, current, target, archive, before_write):
+            before_write()
+            with self.assertRaises(OSError) as error:
+                subprocess.run([self.system / "tmux", "-V"], capture_output=True, check=True)
+            self.assertEqual(error.exception.errno, errno.ETXTBSY)
+            self.transact(tool, current, target, archive)
+
+        self.dnf.side_effect = compete
+        self.tmux(task)
+        self.assertEqual(self.transactions, [(OLD, None)])
+
+    def test_tmux_busy_candidate_during_recovery_is_not_switched_again(self):
+        self.tmux(self.tmux_plan())
+        task = {"tool": "tmux", "action": "rollback", "targetVersion": "v3.7.0"}
+        entry = self.prefix / "bin/tmux"
+        original = adoption.inspect_binary
+
+        def fail_readback(tool, prefix, observed):
+            original(tool, prefix, observed)
+            if observed["installedVersion"] == task["targetVersion"]:
+                guard.side_effect = adoption.Busy("candidate is in use")
+                raise ValueError("readback failed")
+
+        with patch.object(adoption, "inspect_binary", side_effect=fail_readback), \
+                patch.object(root, "block_launches", wraps=root.block_launches) as guard:
+            with self.assertRaises(root.RecoveryNeeded):
+                self.tmux(task)
+        self.assertEqual(adapter.observed_version("tmux", entry), task["targetVersion"])
+
     def test_activity_after_removal_restores_old_rpm_and_never_auto_retries(self):
         t = self.tmux_plan()
         def compete(*args):
@@ -202,7 +260,7 @@ class LifecycleTest(unittest.TestCase):
     def test_netbird_in_place_then_update_and_detect_drift(self):
         task = self.adopt_netbird()
         root.apply("netbird", NETBIRD, task, vendor_recipe())
-        self.backup.assert_called_once_with(VENDOR)
+        self.backup.assert_any_call(VENDOR)
         self.assertEqual(self.transactions, [(VENDOR, NEW)])
         self.assertEqual(adoption.observe("netbird", NETBIRD)["runningVersion"], "v" + NEW.version)
         self.set_installed(VENDOR)
@@ -212,6 +270,7 @@ class LifecycleTest(unittest.TestCase):
         self.assertIn("排除", adoption.observe("netbird", NETBIRD)["management"]["reason"])
 
     def test_netbird_missing_command_with_existing_unit_or_rpm_cannot_install(self):
+        self.command.side_effect = None
         with patch.object(netbird, "command") as command:
             loaded = SimpleNamespace(returncode=0, stdout="loaded")
             missing = SimpleNamespace(returncode=0, stdout="not-found")
@@ -219,14 +278,128 @@ class LifecycleTest(unittest.TestCase):
             inv = adoption.observe("netbird", NETBIRD)
             self.assertNotIn("install", inv["capabilities"])
             self.assertIn("服务", inv["management"]["reason"])
-            command.side_effect = [missing, SimpleNamespace(returncode=0, stderr="")]
+            command.return_value = missing
+            self.command.return_value = SimpleNamespace(returncode=0, stderr="")
             self.assertNotIn("install", adoption.observe("netbird", NETBIRD)["capabilities"])
-            command.side_effect = [missing, SimpleNamespace(returncode=1, stderr="")]
+            self.command.return_value = SimpleNamespace(returncode=1, stderr="")
             self.assertIn("install", adoption.observe("netbird", NETBIRD)["capabilities"])
+
+    def test_netbird_reuses_version_only_for_saved_active_instance(self):
+        self.adopt_netbird()
+        with patch.object(netbird, "daemon_status", return_value=("", False)), \
+                patch.object(netbird, "active_invocation", return_value="a" * 32) as current:
+            self.assertEqual(adoption.observe("netbird", NETBIRD)["runningVersion"], "v" + VENDOR.version)
+            for changed in ("", "b" * 32):
+                current.return_value = changed
+                self.assertNotIn("runningVersion", adoption.observe("netbird", NETBIRD))
+
+    def test_netbird_absence_requires_rpm_database_confirmation(self):
+        self.command.side_effect = None
+        for code, stderr in ((0, ""), (1, "database error"), (2, "")):
+            self.command.return_value = SimpleNamespace(returncode=code, stderr=stderr)
+            with self.subTest(code=code), self.assertRaises(root.RecoveryNeeded):
+                root.restore_rpm("netbird", None, None, NEW)
+        self.dnf.assert_not_called()
+        self.command.return_value = SimpleNamespace(returncode=1, stderr="")
+        root.restore_rpm("netbird", None, None, NEW)
+        self.command.assert_called_with("/usr/bin/rpm", "-q", "--quiet", "netbird")
+        # Even an apparently successful erase may have left a database entry.
+        self.set_installed(NEW)
+        self.command.return_value = SimpleNamespace(returncode=0, stderr="")
+        with self.assertRaises(root.RecoveryNeeded):
+            root.restore_rpm("netbird", None, None, NEW)
+        self.assertEqual(self.transactions, [(NEW, None)])
+
+    def test_netbird_adoption_sync_failure_removes_new_marker_and_hold(self):
+        self.set_installed(VENDOR)
+        task = plan("netbird", adoption.observe("netbird", NETBIRD), "v" + NEW.version)
+        marker = rpm.marker_path("netbird")
+
+        def fail_after_replace(directory):
+            if directory == self.state and marker.exists():
+                raise OSError("injected marker sync failure")
+
+        with patch.object(maintenance, "sync_dir", side_effect=fail_after_replace):
+            with self.assertRaisesRegex(OSError, "injected marker sync failure"):
+                root.apply("netbird", NETBIRD, task, vendor_recipe())
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.config.read_text(), self.orig)
+        self.assertEqual(self.transactions, [])
+
+    def test_netbird_partial_install_does_not_report_recovery(self):
+        task = {"tool": "netbird", "action": "install", "targetVersion": "v" + NEW.version}
+
+        def partial_install(*args):
+            self.transact(*args)
+            (self.system / "netbird").unlink()
+            raise ValueError("RPM registered without entry")
+
+        self.dnf.side_effect = partial_install
+        with patch.object(netbird, "require_fresh_host"), self.assertRaises(root.RecoveryNeeded):
+            root.apply("netbird", NETBIRD, task, vendor_recipe())
+        self.assertEqual(self.transactions, [(None, NEW)])
+        self.assertFalse(rpm.marker_path("netbird").exists())
+        self.assertEqual(self.config.read_text(), self.orig)
+
+    def test_netbird_first_install_sync_failure_cleans_marker_and_rpm(self):
+        task = {"tool": "netbird", "action": "install", "targetVersion": "v" + NEW.version}
+        marker = rpm.marker_path("netbird")
+
+        def fail_after_replace(directory):
+            if directory == self.state and marker.exists():
+                raise OSError("marker sync")
+
+        with patch.object(netbird, "require_fresh_host"), \
+                patch.object(maintenance, "sync_dir", side_effect=fail_after_replace):
+            with self.assertRaisesRegex(ValueError, "已恢复"):
+                root.apply("netbird", NETBIRD, task, vendor_recipe())
+        self.assertEqual(self.transactions, [(None, NEW), (NEW, None)])
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.config.read_text(), self.orig)
+
+    def test_marker_failure_restores_previous_bytes_or_reports_uncertainty(self):
+        self.adopt_netbird()
+        marker = rpm.marker_path("netbird")
+        original = marker.read_bytes()
+        changed = b'{"identity":"replacement"}'
+        with patch.object(maintenance, "sync_dir", side_effect=[OSError("sync"), None]):
+            with self.assertRaisesRegex(OSError, "sync"), root.reversible_write(marker, original, changed):
+                self.fail("write did not report the sync failure")
+        self.assertEqual(marker.read_bytes(), original)
+        with patch.object(maintenance, "sync_dir", side_effect=OSError("sync")):
+            with self.assertRaises(root.RecoveryNeeded), root.reversible_write(marker, original, changed):
+                self.fail("write did not report the sync failure")
+        self.assertEqual(marker.read_bytes(), original)
+        with self.assertRaises(root.RecoveryNeeded), root.reversible_write(marker, original, changed):
+            marker.write_bytes(b"independent edit")
+            raise ValueError("failure after edit")
+        self.assertEqual(marker.read_bytes(), b"independent edit")
+
+    def test_netbird_keeps_verified_candidate_for_offline_recovery(self):
+        task = {"tool": "netbird", "action": "install", "targetVersion": "v" + NEW.version}
+        self.backup.side_effect = save_backup
+        with patch.object(netbird, "require_fresh_host"), \
+                patch.object(native, "download", side_effect=lambda asset, path: path.write_bytes(b"verified RPM")):
+            root.apply("netbird", NETBIRD, task, vendor_recipe())
+        self.ready.assert_called_once_with(task["targetVersion"], False)
+        cached = save_backup(NEW)
+        self.assertEqual(cached, self.dnf.call_args.args[3])
+        self.assertEqual(cached.read_bytes(), b"verified RPM")
+        self.assertEqual(cached.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(cached.parent.stat().st_mode & 0o777, 0o700)
+        another = self.work / "other.rpm"
+        another.write_bytes(b"same metadata, different archive")
+        with self.assertRaisesRegex(ValueError, "不一致"):
+            save_backup(NEW, another)
+        self.assertEqual(cached.read_bytes(), b"verified RPM")
+        self.archive.return_value = VENDOR
+        with self.assertRaisesRegex(ValueError, "不一致"):
+            save_backup(NEW)
+        self.command.assert_not_called()
 
     def test_netbird_loss_of_management_rolls_back_offline(self):
         task = self.adopt_netbird()
-        self.ready.side_effect = lambda version, *args, **kwargs: self.check_healthy(version)
+        self.ready.side_effect = self.check_healthy
         with self.assertRaisesRegex(ValueError, "已恢复"):
             root.apply("netbird", NETBIRD, task, vendor_recipe())
         self.assertEqual(self.transactions, [(VENDOR, NEW), (NEW, VENDOR)])
@@ -235,8 +408,8 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(self.current, VENDOR)
         self.assertIn("netbird", self.config.read_text())
 
-    def check_healthy(self, version):
-        if version == "v" + NEW.version:
+    def check_healthy(self, version, require_connection=True, timeout=90):
+        if version == "v" + NEW.version and require_connection:
             raise ValueError("lost connection")
         return "a" * 32
 

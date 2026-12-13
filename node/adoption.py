@@ -152,7 +152,7 @@ def inspect_rpm(tool, policy, entry, inventory):
         actual = ""
     # A restricted daemon socket may be available only to the root verifier.
     # Reuse its confirmation only for the same systemd service invocation.
-    if not actual and record.get("invocation") and record["invocation"] == netbird.invocation() and netbird.active():
+    if not actual and record.get("invocation") and record["invocation"] == netbird.active_invocation():
         actual = installed
     if actual:
         inventory["runningVersion"] = actual

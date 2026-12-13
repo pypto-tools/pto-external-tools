@@ -2,8 +2,10 @@
 from dataclasses import replace
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -115,6 +117,32 @@ class PolicyTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rpm.dnf_exclusion(bad, "tmux")
 
+    def test_dnf_preserves_quoted_lists_and_rejects_ambiguous_whitespace(self):
+        for quote in ("'", '"'):
+            start = f"[main]\r\nexcludepkgs = {quote}kernel*, fish{quote}  \r\n"
+            changed = rpm.dnf_exclusion(start, "netbird")
+            self.assertEqual(changed, start.replace("fish", "fish netbird"))
+            self.assertEqual(rpm.dnf_exclusion(changed, "netbird"), changed)
+            self.assertEqual(rpm.dnf_exclusion(start, "fish"), start)
+        for value in ("kernel*\tnetbird", "kernel*\u00a0netbird", '"kernel*" tmux', "'kernel*", 'kernel*"'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                rpm.dnf_exclusion("[main]\nexclude=" + value + "\n", "netbird")
+
+    def test_running_executable_prevents_switch_without_changing_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            executable = Path(tmp) / "tmux"
+            shutil.copy2("/usr/bin/sleep", executable)
+            digest = rpm.file_digest(executable)
+            with subprocess.Popen([executable, "30"]) as user:
+                try:
+                    with self.assertRaises(adoption.Busy), root.block_launches(executable):
+                        self.fail("maintenance proceeded with a running executable")
+                    self.assertIsNone(user.poll())
+                finally:
+                    user.terminate()
+            self.assertEqual(rpm.file_digest(executable), digest)
+            self.assertTrue(os.access(executable, os.X_OK))
+
     def test_exact_dnf_transaction_has_no_dependency_side_effects(self):
         b = Mock()
         b.conf = SimpleNamespace()
@@ -149,8 +177,7 @@ class PolicyTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             netbird.verify_vendor(replace(VENDOR, signer="a" * 16))
         version = "v" + VENDOR.version
-        with patch.object(netbird, "invocation", return_value="a" * 32) as invocation, \
-                patch.object(netbird, "command", return_value=SimpleNamespace(returncode=0)) as command, \
+        with patch.object(netbird, "active_invocation", return_value="a" * 32) as invocation, \
                 patch.object(netbird, "daemon_status", return_value=(version, False)) as status:
             with self.assertRaises(ValueError):
                 netbird.wait_ready(version, timeout=0)
@@ -162,7 +189,22 @@ class PolicyTest(unittest.TestCase):
             invocation.return_value = ""
             with self.assertRaises(ValueError):
                 netbird.wait_ready(version, timeout=0)
-            invocation.return_value = "a" * 32
-            command.return_value.returncode = 3
+            invocation.side_effect = ["a" * 32, "b" * 32]
             with self.assertRaises(ValueError):
                 netbird.wait_ready(version, timeout=0)
+
+    def test_only_an_active_instance_can_supply_an_invocation_id(self):
+        instance = "a" * 32
+        state = SimpleNamespace(returncode=0, stdout=f"InvocationID={instance}\nActiveState=active\n")
+        with patch.object(netbird, "command", return_value=state) as command:
+            self.assertEqual(netbird.active_invocation(), instance)
+            command.assert_called_once()
+            self.assertIn("ActiveState", command.call_args.args)
+            self.assertIn("InvocationID", command.call_args.args)
+            state.stdout = f"ActiveState=inactive\nInvocationID={instance}\n"
+            self.assertEqual(netbird.active_invocation(), "")
+            state.stdout = "ActiveState=active\nInvocationID=partial\n"
+            self.assertEqual(netbird.active_invocation(), "")
+            state.stdout = f"ActiveState=active\nInvocationID={instance}\n"
+            state.returncode = 3
+            self.assertEqual(netbird.active_invocation(), "")

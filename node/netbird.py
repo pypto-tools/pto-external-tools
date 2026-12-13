@@ -6,7 +6,7 @@ import time
 
 import native
 from adapter import numbers
-from rpm_provider import command
+from rpm_provider import command, package_absent
 
 SIGNER = "dffeab2fd267a61f"
 UPSTREAM = "netbirdio/netbird"
@@ -72,19 +72,18 @@ def require_fresh_host():
     unit = command("/usr/bin/systemctl", "show", "netbird.service", "-p", "LoadState", "--value", timeout=5)
     if unit.returncode not in (0, 4) or unit.stdout.strip() != "not-found":
         raise ValueError("无法确认 NetBird 服务缺失，请先核对现有服务和入口")
-    package = command("/usr/bin/rpm", "-q", "--quiet", "netbird")
-    if package.returncode != 1 or package.stderr.strip():
+    if not package_absent("netbird"):
         raise ValueError("无法确认 NetBird RPM 缺失，请先核对软件包和入口")
 
 
-def active():
-    return command("/usr/bin/systemctl", "is-active", "--quiet", "netbird.service", timeout=5).returncode == 0
-
-
-def invocation():
-    result = command("/usr/bin/systemctl", "show", "netbird.service", "-p", "InvocationID", "--value", timeout=5)
-    if result.returncode == 0 and re.fullmatch("[a-f0-9]{32}", result.stdout.strip()):
-        return result.stdout.strip()
+def active_invocation():
+    result = command("/usr/bin/systemctl", "show", "netbird.service", "-p", "ActiveState", "-p", "InvocationID", timeout=5)
+    if result.returncode:
+        return ""
+    fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    instance = fields.get("InvocationID", "")
+    if fields.get("ActiveState") == "active" and re.fullmatch("[a-f0-9]{32}", instance) and instance != "0" * 32:
+        return instance
     return ""
 
 
@@ -105,10 +104,10 @@ def wait_ready(version, require_connection=True, timeout=90):
     deadline = time.monotonic() + timeout
     while True:
         try:
-            actual, connected = daemon_status()
-            if actual == version and (connected or not require_connection):
-                instance = invocation()
-                if instance and active():
+            instance = active_invocation()
+            if instance:
+                actual, connected = daemon_status()
+                if actual == version and (connected or not require_connection) and active_invocation() == instance:
                     return instance
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             pass

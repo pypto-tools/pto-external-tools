@@ -80,6 +80,8 @@ def ensure_directory(path, mode=0o755):
     maintenance.directory(path)
     if mode == 0o700 and path.stat().st_mode & 0o077:
         raise ValueError(f"回退目录需要私有权限：{path}")
+    # A previous mkdir may have succeeded even though its parent sync failed.
+    maintenance.sync_dir(path.parent)
 
 
 def save_backup(package, source=None):
@@ -102,10 +104,11 @@ def save_backup(package, source=None):
             with files[0].open("rb") as f:
                 os.fsync(f.fileno())
             os.rename(files[0], dest)
-            maintenance.sync_dir(folder)
     if (rpm.verified_archive(package.name, dest) != package
             or source is not None and rpm.file_digest(dest) != rpm.file_digest(source)):
         raise ValueError("已保存的回退包与当前系统 RPM 不一致")
+    # A cached RPM may come from a rename whose directory sync failed.
+    maintenance.sync_dir(folder)
     return dest
 
 
@@ -370,6 +373,8 @@ def apply_netbird(policy, task, recipe, before):
                     if old:
                         rpm.command("/usr/bin/systemctl", "start", "netbird.service", timeout=60)
                         confirm(old)
+                    else:
+                        netbird.require_fresh_host()
                 except Exception as recovery:
                     raise RecoveryNeeded(f"NetBird 恢复未核实，请检查本机及 {rpm.STATE}/backups") from recovery
                 if isinstance(error, RecoveryNeeded):

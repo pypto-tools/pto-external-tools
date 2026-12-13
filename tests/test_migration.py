@@ -161,6 +161,23 @@ class LifecycleTest(unittest.TestCase):
         self.assertIn("多个", inv["management"]["reason"])
         self.assertNotIn("update", inv["capabilities"])
 
+    def test_repeated_install_skips_only_the_exact_managed_version(self):
+        task = {"tool": "tmux", "action": "install", "targetVersion": "v3.8.0"}
+        self.tmux(task)
+        inv = adoption.observe("tmux", TMUX)
+        self.assertNotIn("install", inv["capabilities"])
+        self.assertEqual(adoption.handle("tmux", TMUX, task)["status"], "skipped")
+        self.tmux(task)
+        self.materialize.assert_called_once()
+        self.dnf.assert_not_called()
+        for changed in (dict(inv, management={"state": "blocked"}),
+                        dict(inv, management={"state": "migrate"}),
+                        dict(inv, runningVersion="v3.7.0"), dict(inv, installedVersion="v3.7.0")):
+            self.assertEqual(adoption.decide(task, changed)[0], "conflict")
+        with self.assertRaises(ValueError):
+            self.tmux(dict(task, targetVersion="v3.9.0"))
+        self.materialize.assert_called_once()
+
     def test_new_session_before_commit_yields_no_changes(self):
         t = self.tmux_plan()
         def compete(*args):
@@ -341,6 +358,19 @@ class LifecycleTest(unittest.TestCase):
         self.assertFalse(rpm.marker_path("netbird").exists())
         self.assertEqual(self.config.read_text(), self.orig)
 
+    def test_netbird_first_install_recovery_requires_unit_removal(self):
+        task = {"tool": "netbird", "action": "install", "targetVersion": "v" + NEW.version}
+        self.ready.side_effect = ValueError("candidate not ready")
+
+        def unit_state(*args, **kwargs):
+            return SimpleNamespace(returncode=0, stdout="loaded" if self.transactions else "not-found")
+
+        with patch.object(netbird, "command", side_effect=unit_state), self.assertRaises(root.RecoveryNeeded):
+            root.apply("netbird", NETBIRD, task, vendor_recipe())
+        self.assertEqual(self.transactions, [(None, NEW), (NEW, None)])
+        self.assertFalse((self.system / "netbird").exists())
+        self.assertEqual(self.config.read_text(), self.orig)
+
     def test_netbird_first_install_sync_failure_cleans_marker_and_rpm(self):
         task = {"tool": "netbird", "action": "install", "targetVersion": "v" + NEW.version}
         marker = rpm.marker_path("netbird")
@@ -374,6 +404,30 @@ class LifecycleTest(unittest.TestCase):
             marker.write_bytes(b"independent edit")
             raise ValueError("failure after edit")
         self.assertEqual(marker.read_bytes(), b"independent edit")
+
+    def test_backup_parents_must_sync_even_on_retry(self):
+        task = {"tool": "netbird", "action": "install", "targetVersion": "v" + NEW.version}
+        self.backup.side_effect = save_backup
+        folder = self.state / "backups"
+        cached = folder / (NEW.identity + ".rpm")
+
+        def require_synced(parent):
+            if parent == entry.parent and entry.exists() and self.config.read_text() == self.orig:
+                raise OSError("parent sync failed")
+
+        with patch.object(netbird, "require_fresh_host"), \
+                patch.object(native, "download", side_effect=lambda asset, path: path.write_bytes(b"verified RPM")):
+            for entry in (self.state, folder, cached):
+                for attempt in range(2):
+                    with self.subTest(entry=entry.name, attempt=attempt), \
+                            patch.object(maintenance, "sync_dir", side_effect=require_synced), \
+                            self.assertRaisesRegex(OSError, "parent sync failed"):
+                        root.apply("netbird", NETBIRD, task, vendor_recipe())
+                    self.dnf.assert_not_called()
+                    self.assertEqual(self.config.read_text(), self.orig)
+            self.assertEqual(cached.read_bytes(), b"verified RPM")
+            root.apply("netbird", NETBIRD, task, vendor_recipe())
+            self.assertEqual(self.transactions, [(None, NEW)])
 
     def test_netbird_keeps_verified_candidate_for_offline_recovery(self):
         task = {"tool": "netbird", "action": "install", "targetVersion": "v" + NEW.version}

@@ -99,7 +99,7 @@ def dnf_exclusion(config, tool):
     """Preserve unrelated DNF settings. Reject ambiguous multiline or duplicate options."""
     lines = config.splitlines(keepends=True)
     sections = [i for i, line in enumerate(lines) if re.match(r"^\s*\[main\]\s*$", line, re.I)]
-    if len(sections) != 1:
+    if len(sections) != 1 or not lines[sections[0]].startswith("[main]"):
         raise ValueError("DNF 配置缺少唯一的 [main] 段")
     start = sections[0] + 1
     end = next((i for i in range(start, len(lines)) if lines[i].lstrip().startswith("[")), len(lines))
@@ -109,6 +109,10 @@ def dnf_exclusion(config, tool):
     if options:
         i = options[0]
         line = lines[i]
+        # libdnf treats indented text as a continuation of the previous
+        # option and does not recognize differently cased exclusion keys.
+        if not re.match(r"^(?:excludepkgs|exclude)[ \t]*=", line):
+            raise ValueError("DNF 排除设置必须是独立、顶格的小写选项，请人工核对")
         value = line.split("=", 1)[1].strip(" \t\r\n")
         # libdnf strips an enclosing pair of quotes from the entire list.
         # Preserve the pair, spacing and line ending when inserting a name.

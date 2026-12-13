@@ -222,6 +222,12 @@ def check_summary(inv):
 
 def decide(task, inv):
     action = task["action"]
+    # Installation may have completed between the Agent probe and this check.
+    # An exact match is a no-op, not permission to install over an existing tool.
+    if (action == "install" and inv["presence"] == "present"
+            and inv.get("management", {}).get("state") == "managed"
+            and inv.get("installedVersion") == inv.get("runningVersion") == task["targetVersion"]):
+        return adapter.decision(action, task["targetVersion"], inv)
     if action not in inv["capabilities"]:
         return "conflict", check_summary(inv)
     if action == ADOPT:

@@ -128,6 +128,17 @@ class PolicyTest(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 rpm.dnf_exclusion("[main]\nexclude=" + value + "\n", "netbird")
 
+    def test_dnf_rejects_continuations_and_unrecognized_exclusion_keys(self):
+        header = "[main]\nexclude_from_weak=kernel\n"
+        for key in ("  excludepkgs", "\texclude", "EXCLUDE", "ExcludePkgs"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                rpm.dnf_exclusion(header + key + "=netbird\n", "netbird")
+        with self.assertRaises(ValueError):
+            rpm.dnf_exclusion("[Main]\nexcludepkgs=netbird\n", "netbird")
+        for key in ("exclude", "excludepkgs"):
+            config = header + key + "=netbird\n"
+            self.assertEqual(rpm.dnf_exclusion(config, "netbird"), config)
+
     def test_running_executable_prevents_switch_without_changing_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             executable = Path(tmp) / "tmux"

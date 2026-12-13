@@ -314,6 +314,8 @@ def apply_netbird(policy, task, recipe, before):
     import netbird
 
     tool = "netbird"
+    path = rpm.marker_path(tool)
+    original_marker = file_contents(path)
     if before["presence"] == "present":
         old = rpm.package_info(tool)
         netbird.verify_vendor(old)
@@ -323,14 +325,19 @@ def apply_netbird(policy, task, recipe, before):
     else:
         old = None
 
-    def confirm(package, require_connection=True):
+    def confirm(package, require_connection=True, *, publish=True):
         invocation = netbird.wait_ready("v" + package.version, require_connection)
         if rpm.package_info(tool) != package:
             raise ValueError("NetBird RPM 与验收目标不符")
+        # A rollback must still verify service health when the marker is
+        # uncertain. Never adopt a concurrent edit as the new write baseline.
+        if not publish:
+            return
+        if file_contents(path) != original_marker:
+            raise RecoveryNeeded(f"NetBird 接管记录已变化，请核对 {path}")
         marker = {"identity": package.identity, "digest": package.digest, "invocation": invocation}
-        path = rpm.marker_path(tool)
         desired = json.dumps(marker).encode()
-        with reversible_write(path, file_contents(path), desired):
+        with reversible_write(path, original_marker, desired):
             if file_contents(path) != desired:
                 raise ValueError("NetBird 接管记录写入后无法核实")
 
@@ -359,6 +366,8 @@ def apply_netbird(policy, task, recipe, before):
             check_source(tool, policy, before)
             if old:
                 netbird.wait_ready("v" + old.version, timeout=10)
+            if file_contents(path) != original_marker:
+                raise ValueError("NetBird 接管记录已变化，请重新检查")
             started = True
 
         with hold_for_center(tool):
@@ -372,7 +381,7 @@ def apply_netbird(policy, task, recipe, before):
                     restore_rpm(tool, old, backup, candidate)
                     if old:
                         rpm.command("/usr/bin/systemctl", "start", "netbird.service", timeout=60)
-                        confirm(old)
+                        confirm(old, publish=not isinstance(error, RecoveryNeeded))
                     else:
                         netbird.require_fresh_host()
                 except Exception as recovery:

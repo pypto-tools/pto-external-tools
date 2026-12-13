@@ -459,13 +459,67 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(self.transactions, [(VENDOR, NEW), (NEW, VENDOR)])
         record = json.loads(rpm.marker_path("netbird").read_bytes())
         self.assertEqual(record["identity"], VENDOR.identity)
+        self.assertEqual(record["invocation"], "b" * 32)
         self.assertEqual(self.current, VENDOR)
         self.assertIn("netbird", self.config.read_text())
+
+    def test_netbird_marker_drift_during_preflight_stops_before_transaction(self):
+        task = self.adopt_netbird()
+        marker = rpm.marker_path("netbird")
+        edited = json.loads(marker.read_bytes())
+        edited["invocation"] = "c" * 32
+
+        def preflight(*args, **kwargs):
+            marker.write_text(json.dumps(edited))
+            return "c" * 32
+
+        self.ready.side_effect = preflight
+        with self.assertRaisesRegex(ValueError, "接管记录已变化"):
+            root.apply("netbird", NETBIRD, task, vendor_recipe())
+        self.assertEqual(self.transactions, [])
+        self.assertEqual(json.loads(marker.read_bytes()), edited)
+        self.assertEqual(self.current, VENDOR)
+
+    def test_netbird_update_preserves_independent_marker_edit_after_replace(self):
+        task = self.adopt_netbird()
+        marker = rpm.marker_path("netbird")
+        edited = b'{"identity":"independent edit"}'
+
+        def edit_and_fail(directory):
+            if directory == self.state and json.loads(marker.read_bytes())["identity"] == NEW.identity:
+                marker.write_bytes(edited)
+                raise OSError("marker directory sync failed")
+
+        with patch.object(maintenance, "sync_dir", side_effect=edit_and_fail), \
+                self.assertRaises(root.RecoveryNeeded):
+            root.apply("netbird", NETBIRD, task, vendor_recipe())
+        self.assertEqual(self.transactions, [(VENDOR, NEW), (NEW, VENDOR)])
+        self.assertEqual(self.current, VENDOR)
+        self.ready.assert_called_with("v" + VENDOR.version, True)
+        self.assertEqual(marker.read_bytes(), edited)
+
+    def test_netbird_update_preserves_marker_changed_during_health_check(self):
+        task = self.adopt_netbird()
+        marker = rpm.marker_path("netbird")
+        edited = b'{"identity":"independent edit"}'
+
+        def check(version, require_connection=True, timeout=90):
+            if version == "v" + NEW.version:
+                marker.write_bytes(edited)
+                raise ValueError("lost connection")
+            return "b" * 32
+
+        self.ready.side_effect = check
+        with self.assertRaises(root.RecoveryNeeded):
+            root.apply("netbird", NETBIRD, task, vendor_recipe())
+        self.assertEqual(self.transactions, [(VENDOR, NEW), (NEW, VENDOR)])
+        self.ready.assert_called_with("v" + VENDOR.version, True)
+        self.assertEqual(marker.read_bytes(), edited)
 
     def check_healthy(self, version, require_connection=True, timeout=90):
         if version == "v" + NEW.version and require_connection:
             raise ValueError("lost connection")
-        return "a" * 32
+        return "b" * 32
 
     def test_netbird_failed_recovery_is_unknown(self):
         task = self.adopt_netbird()

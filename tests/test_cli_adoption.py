@@ -145,6 +145,67 @@ class CliTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "回退"):
                 self.apply(tool, "update", "v2.0.0")
 
+    def test_retry_keeps_the_original_link_on_success_and_failed_verification(self):
+        for tool in TOOLS:
+            with self.subTest(tool=tool):
+                slot, entry, relative = adapter.paths(tool, self.prefix)
+                entry.parent.mkdir(exist_ok=True)
+                target = slot / relative
+                entry.symlink_to(os.path.relpath(target, entry.parent) if tool == TOOLS[0] else target)
+                original = root.identity(entry)
+                self.assertEqual(cli.observe(tool, POLICY),
+                                 {"presence": "absent", "capabilities": ["probe", "install"]})
+
+                def fail_readback(name, path):
+                    if path == entry:
+                        raise ValueError("readback failed")
+                    return version(name, path)
+
+                with patch.object(adapter, "observed_version", side_effect=fail_readback):
+                    with self.assertRaisesRegex(ValueError, "切换后"):
+                        self.apply(tool, "install", "v1.0.0")
+                self.assertFalse(adapter.exists(slot))
+                self.assertEqual(root.identity(entry), original)
+                self.apply(tool, "install", "v1.0.0")
+                self.assertEqual(root.identity(entry), original)
+                self.assertEqual(version(tool, entry), "v1.0.0")
+
+    def test_retry_rejects_foreign_links_residual_slots_and_concurrent_changes(self):
+        tool = TOOLS[1]
+        slot, entry, relative = adapter.paths(tool, self.prefix)
+        entry.parent.mkdir()
+        entry.symlink_to(slot / relative)
+        self.foreign.add(entry)
+        with self.assertRaisesRegex(ValueError, "链接"):
+            self.apply(tool, "install", "v1.0.0")
+        self.foreign.clear()
+        with patch.object(rpm, "command", return_value=subprocess.CompletedProcess([], 0, "package", "")):
+            with self.assertRaisesRegex(ValueError, "系统软件包"):
+                self.apply(tool, "install", "v1.0.0")
+        slot.mkdir()
+        with self.assertRaises(ValueError):
+            self.apply(tool, "install", "v1.0.0")
+        slot.rmdir()
+        entry.unlink()
+        entry.symlink_to(entry.parent / "extra/.." / os.path.relpath(slot / relative, entry.parent))
+        with self.assertRaisesRegex(ValueError, "非标准"):
+            self.apply(tool, "install", "v1.0.0")
+        self.download.assert_not_called()
+        entry.unlink()
+        entry.symlink_to(slot / relative)
+
+        def replace(*args):
+            build(*args)
+            replacement = entry.with_suffix(".new")
+            replacement.symlink_to(slot / relative)
+            replacement.replace(entry)
+
+        self.download.side_effect = replace
+        with self.assertRaisesRegex(ValueError, "原安装已变化"):
+            self.apply(tool, "install", "v1.0.0")
+        self.assertTrue(entry.is_symlink())
+        self.assertFalse(adapter.exists(slot))
+
     def test_tampering_and_downgrade(self):
         tool = TOOLS[0]
         slot, entry, _, task = self.source(tool)

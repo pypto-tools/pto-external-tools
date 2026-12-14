@@ -42,6 +42,7 @@ def switch(tool, policy, task, before, staged, original):
     version = task["targetVersion"]
     adopting = task["action"] == adoption.ADOPT
     existing = before.get("management", {}).get("state") == "managed"
+    reuse_link = task["action"] == "install" and original[0] is not None
     target = slot / relative
     candidate = identity(staged), identity(staged / relative)
     backup = None
@@ -75,7 +76,7 @@ def switch(tool, policy, task, before, staged, original):
                     if identity(backup) != original[0]:
                         raise ValueError("切换期间原入口已变化")
                 maintenance.sync_dir(backup.parent)
-            else:
+            elif not reuse_link:
                 entry.symlink_to(target)
                 linked = True
             maintenance.sync_dir(entry.parent)
@@ -83,6 +84,7 @@ def switch(tool, policy, task, before, staged, original):
         after = cli.observe(tool, policy)
         if (after.get("management", {}).get("state") != "managed"
                 or after.get("installedVersion") != version or after.get("runningVersion") != version
+                or (reuse_link and identity(entry) != original[0])
                 or (identity(slot), identity(target)) != candidate):
             raise ValueError("切换后未能核实受管入口和目标版本")
     except Exception:

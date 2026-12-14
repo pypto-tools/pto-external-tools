@@ -1,5 +1,6 @@
 """Read-only checks for centrally installed Claude Code and Antigravity CLIs."""
 import json
+import os
 from pathlib import Path
 import stat
 import sys
@@ -101,6 +102,14 @@ def observe(tool, policy):
         managed = adapter.npm_bin_link(entry, slot, relative)
         if entry.is_symlink() and (not managed or entry.lstat().st_uid != 0):
             raise ValueError(f"入口链接来源不受支持，请核对 {entry} 是否指向 {slot / relative}")
+        if managed and not adapter.exists(slot):
+            # The legacy installer published this link before the package.
+            # Only reuse an exact target, never a path with extra indirection.
+            target = slot / relative
+            if os.readlink(entry) not in (str(target), os.path.relpath(target, entry.parent)):
+                raise ValueError(f"无法复用非标准入口链接：{entry}")
+            unmanaged_by_system(entry, required=False)
+            return {"presence": "absent", "capabilities": ["probe", "install"]}
         if not managed and adapter.exists(slot):
             raise ValueError(f"独立入口与软件目录 {slot} 同时存在，请先核对")
         binary = slot / relative if managed else entry

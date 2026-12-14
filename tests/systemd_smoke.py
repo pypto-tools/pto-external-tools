@@ -141,6 +141,31 @@ def node_fixture(center, platform, tool):
         invite.chmod(0o600)
         run("/usr/bin/python3", installer, "--node", NODE, "--invite-file", invite)
     center.until(lambda s: any(o["tool"] == "pto-agent" and o.get("signedMaintenance") for o in s["inventory"]), "signed maintenance support")
+    return namespace
+
+
+def exercise_local_adoption(center, namespace, tool, digest):
+    # Use the verified first install to model an existing standalone CLI.
+    # All paths below belong to this VM's private bind-mount fixture.
+    package, command, binary = TOOLS[tool]
+    slot = namespace / ("modules" if tool == "claude-code" else "native") / package
+    entry = namespace / "bin" / command
+    if not entry.is_symlink():
+        raise ValueError("expected an installed CLI link in the private fixture")
+    original = namespace / "original"
+    slot.rename(original)
+    os.replace(original / binary, entry)
+    original_inode = entry.stat().st_ino
+    center.action(tool, digest, "custom.adopt-check", "succeeded")
+    center.until(lambda s: any(o["tool"] == tool and o.get("management", {}).get("state") == "migrate"
+                               for o in s["inventory"]), "standalone CLI detection", 30)
+    center.api("executor-grants", {"action": "custom.adopt", "bundle": digest, "groups": ["CI"], "expectedGroups": []})
+    center.action(tool, digest, "custom.adopt", "succeeded")
+    backup, = (entry.parent / ".pto-backups").iterdir()
+    if not entry.is_symlink() or backup.stat().st_ino != original_inode:
+        raise ValueError("CLI switch did not preserve the original executable")
+    center.until(lambda s: any(o["tool"] == tool and o.get("management", {}).get("state") == "managed"
+                               for o in s["inventory"]), "managed CLI detection", 30)
 
 
 @contextmanager
@@ -178,7 +203,7 @@ def exercise(args):
             public = keys / "release.pub"
             center.api("tool-publisher", {"repository": REPO, "tool": tool, "publicKey": public.read_text().strip(),
                                           "repositoryKey": True})
-            node_fixture(center, args.platform, tool)
+            namespace = node_fixture(center, args.platform, tool)
             versions = []
             for recipe in recipes:
                 bundle = work / (packages[recipe["version"]] + ".json")
@@ -201,6 +226,9 @@ def exercise(args):
             observed("absent")
             center.action(tool, versions[0], "install", "succeeded")
             observed("present", recipes[0]["version"])
+            if tool in ("claude-code", "antigravity"):
+                exercise_local_adoption(center, namespace, tool, versions[0])
+                observed("present", recipes[0]["version"])
             if len(versions) > 1:
                 center.action(tool, versions[-1], "update", "succeeded")
                 observed("present", recipes[-1]["version"])

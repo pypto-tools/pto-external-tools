@@ -48,6 +48,8 @@ class CliTest(unittest.TestCase):
         (self.system / "rpm").touch()
         self.patch(adapter, "PREFIX", self.prefix)
         self.patch(rpm, "SYSTEM_BIN", self.system)
+        self.patch(cli, "DPKG_STATUS", tmp / "dpkg-status")
+        self.patch(cli, "RPM_DATABASES", (tmp / "rpm", tmp / "sysimage-rpm"))
         self.patch(adapter, "observed_version", side_effect=version)
         self.download = self.patch(packages, "materialize", side_effect=build)
         self.query = self.patch(rpm, "command", side_effect=self.no_owner)
@@ -169,6 +171,42 @@ class CliTest(unittest.TestCase):
             root.apply(tool, POLICY, task, recipe(tool, "v2.0.0"))
         self.assertEqual(version(tool, entry), "v1.0.1")
         self.assertFalse(slot.exists())
+
+    def test_dpkg_host_with_auxiliary_rpm(self):
+        cli.DPKG_STATUS.write_text("Package: dpkg\n")
+        (self.system / "dpkg-query").touch()
+        cli.RPM_DATABASES[0].mkdir()
+        for tool in TOOLS:
+            _, _, _, task = self.source(tool)
+            root.apply(tool, POLICY, task, recipe(tool, "v2.0.0"))
+            self.assertEqual(cli.observe(tool, POLICY)["management"]["state"], "managed")
+        self.assertTrue(self.query.called)
+        for call in self.query.call_args_list:
+            self.assertEqual(call.args[:2], (str(self.system / "dpkg-query"), "-S"))
+
+    def test_dpkg_requires_unambiguous_ownership(self):
+        entry = self.prefix / "bin/agy"
+        cli.DPKG_STATUS.write_text("Package: dpkg\n")
+        with self.assertRaisesRegex(ValueError, "无法核实"):
+            cli.unmanaged_by_system(entry, required=False)
+        (self.system / "dpkg-query").touch()
+        for db in cli.RPM_DATABASES:
+            db.mkdir()
+            (db / "rpmdb.sqlite").touch()
+            with self.assertRaisesRegex(ValueError, "系统 RPM"):
+                cli.unmanaged_by_system(entry)
+            (db / "rpmdb.sqlite").unlink()
+        self.query.assert_not_called()
+        self.query.side_effect = None
+        self.query.return_value = subprocess.CompletedProcess([], 0, "package", "")
+        with self.assertRaisesRegex(ValueError, "系统软件包"):
+            cli.unmanaged_by_system(entry)
+        self.query.return_value = subprocess.CompletedProcess([], 1, "", "error reading status")
+        with self.assertRaisesRegex(ValueError, "无法确认"):
+            cli.unmanaged_by_system(entry)
+        with patch.object(Path, "iterdir", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                cli.unmanaged_by_system(entry)
 
     def test_untrusted_ambiguous_or_system_owned(self):
         tool = TOOLS[1]

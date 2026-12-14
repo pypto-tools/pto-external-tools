@@ -1,11 +1,15 @@
 """Read-only checks for centrally installed Claude Code and Antigravity CLIs."""
 import json
+from pathlib import Path
 import stat
 import sys
 
 import adapter
 import adoption
 import rpm_provider as rpm
+
+DPKG_STATUS = Path("/var/lib/dpkg/status")
+RPM_DATABASES = (Path("/var/lib/rpm"), Path("/usr/lib/sysimage/rpm"))
 
 
 def validate_policy(tool, policy):
@@ -24,15 +28,26 @@ def check_directories(slot, entry):
 
 
 def unmanaged_by_system(entry, *, required=True):
-    # A query failure is not proof of absence. Accept only the explicit C-locale
-    # "not owned" response from every installed package manager.
+    # Debian's optional rpm utility may consult a private database under HOME.
+    # Only skip it when dpkg is usable and there is no system RPM data.
+    dpkg = adapter.exists(DPKG_STATUS)
+    if dpkg:
+        rpm.trusted_file(DPKG_STATUS)
+        with DPKG_STATUS.open("rb") as status:
+            if not status.read(1):
+                raise ValueError("无法核实 dpkg 系统包归属")
+        if any(adapter.exists(db) and any(db.iterdir()) for db in RPM_DATABASES):
+            raise ValueError("同时检测到 dpkg 和系统 RPM 数据库，无法确认软件包归属")
+
+    # A query failure is not proof of absence. Accept only explicit C-locale
+    # "not owned" responses.
     checked = False
     for name, flag, missing in (
         ("rpm", "-qf", f"file {entry} is not owned by any package"),
         ("dpkg-query", "-S", f"dpkg-query: no path found matching pattern {entry}"),
     ):
         cli = rpm.SYSTEM_BIN / name
-        if not adapter.exists(cli):
+        if (name == "rpm" and dpkg) or not adapter.exists(cli):
             continue
         result = rpm.command(str(cli), flag, str(entry))
         if result.returncode == 0:
@@ -40,7 +55,7 @@ def unmanaged_by_system(entry, *, required=True):
         if result.returncode != 1 or (result.stdout + result.stderr).strip() != missing:
             raise ValueError(f"{name} 无法确认 {entry} 的软件包归属")
         checked = True
-    if required and not checked:
+    if (required or dpkg) and not checked:
         raise ValueError("缺少 rpm 或 dpkg-query，无法核实系统包归属")
 
 

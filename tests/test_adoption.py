@@ -52,7 +52,7 @@ class PolicyTest(unittest.TestCase):
         for tool in catalog.TOOLS:
             program = catalog.maintenance_program(tool)
             self.assertEqual(program, catalog.maintenance_program(tool))
-            if tool in ("tmux", "netbird"):
+            if tool in ("tmux", "netbird", "claude-code", "antigravity"):
                 with tempfile.TemporaryDirectory() as tmp:
                     path = Path(tmp) / "probe"
                     path.write_bytes(catalog.managed_program(tool, catalog.adoption_policy(tool), root=False))

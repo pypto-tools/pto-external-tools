@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "node"))
 from adapter import NPM_TOOLS, TOOLS as CLI_TOOLS, WRITES, numbers
 import adoption
+import cli_adoption
 import netbird
 import packages as upstream
 
@@ -100,7 +101,10 @@ def adoption_policy(tool):
     if not path.exists():
         return None
     policy = load(path)
-    adoption.validate_policy(tool, policy)
+    if isinstance(policy, dict) and policy.get("provider") == "local-cli":
+        cli_adoption.validate_policy(tool, policy)
+    else:
+        adoption.validate_policy(tool, policy)
     return policy
 
 
@@ -122,6 +126,13 @@ def managed_program(tool, policy, *, root):
     if root:
         files.extend(["packages.py", "maintenance.py", "managed_maintenance.py"])
     module, name = ("managed_maintenance", "run_signed") if root else ("adoption", "main")
+    if policy.get("provider") == "local-cli":
+        cli_adoption.validate_policy(tool, policy)
+        files.append("cli_adoption.py")
+        module = "cli_adoption"
+        if root:
+            files.append("cli_maintenance.py")
+            module = "cli_maintenance"
     start = f"from {module} import {name}\n{name}({tool!r}, {dict(sorted(policy.items()))!r})\n"
     return executable(files, start)
 

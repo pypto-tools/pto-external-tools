@@ -27,8 +27,8 @@ gh workflow run publish.yml --ref main -f all=true
 
 1. 使用含「与此仓库明确登记的工具共用密钥」选项的 Center。进入「工具与配置 → 工具发布密钥 → 接入工具」，填写 `codex-cli` 和 `pypto-tools/pto-external-tools`，勾选共用密钥，选择「登记已有公钥」并粘贴本仓库的公开密钥。[查看 release.pub](publisher/release.pub)
 2. 按需登记其余工具 ID，使用「沿用此公钥」。分别点击「验证 GitHub 发布」，也可以等待 15 分钟的自动检查。每条记录跟踪 `catalog/<工具ID>.json`。
-3. 在「工具与配置」中选择工具和发布包，点击「审核维护程序」，核对工具、仓库、发布者和维护程序的 SHA-256 指纹，批准允许执行这份代码的节点分组。例如选择 `CI`，则该分组的节点可以使用这份维护程序。相同工具、仓库、发布者和程序指纹可沿用此前批准的分组。维护代码改变后，新指纹需要审核一次。
-4. 点击「设置 root 动作授权」，分别为 `install`、`update`、`rollback` 选择分组。节点至少属于一个同时获准执行该程序和该动作的分组，才能执行相应操作。选择一台或多台节点，预览后发布，或在新机安装工作流中使用该包。
+3. 在「工具与配置」选择工具和发布包，点击「管理授权」，核对工具、仓库、发布者和维护程序的 SHA-256 指纹。相同工具、仓库、发布者和程序指纹可沿用此前批准的分组。维护代码改变后，新指纹需要审核一次。
+4. 在同一行勾选维护程序和所需动作，再保存授权。安装、更新、回退和接管分别授权。保留两个授权入口的 Center 需依次使用「审核维护程序」和「设置 root 动作授权」。节点至少属于一个同时获准执行该程序和该动作的分组，才能执行相应操作。选择一台或多台节点，预览后发布，或在新机安装工作流中使用该包。
 5. 回退时选择已登记的较低软件版本并下发 `rollback`。缺少旧版本时，可上传该 Release 的签名 JSON，或用仓库、完整提交 SHA 和对应的 `releases/<工具ID>/vX.Y.Z+pto.N.json` 导入。[工具发行包](https://github.com/pypto-tools/pto-external-tools/releases)
 
 ## 节点准备
@@ -50,11 +50,25 @@ gh workflow run publish.yml --ref main -f all=true
 
 ## 接管已有安装
 
-首批策略见 [tmux](tools/tmux/adoption.json) 和 [NetBird](tools/netbird/adoption.json)。需要先发布支持接管的 Center、Agent、执行器和含两个自定义动作的外部工具包。历史包保留原来的能力。其他六个工具继续使用原维护程序，本次接入不会改变它们的授权指纹。
+接管策略见 [Claude Code](tools/claude-code/adoption.json)、[Antigravity](tools/antigravity/adoption.json)、[tmux](tools/tmux/adoption.json) 和 [NetBird](tools/netbird/adoption.json)。需要 v0.6.0 或更新的 Center、Agent、执行器和含两个自定义动作的外部工具包。历史包保留原来的能力。没有接管按钮时先核对所选打包修订。
 
 1. 在 Center 的「工具与配置」选择新包，选一台或多台主机，发布「接管检查」。检查只盘点来源、版本、目录、能力和进程占用。备份下载、可信签名验证和最终的事务检查在执行器内进行。
 2. 逐机核对主机详情工具表。缺少工具可以首次安装。出现多入口、非受信任目录、依赖冲突或未知来源时，先处理具体原因。不会覆盖系统包管理器拥有的文件。
-3. 管理员在同一节点分组批准维护程序指纹和 `custom.adopt` 动作，预览原 RPM 及接管方式，确认后发布。接管、更新、回退的授权相互独立。下发后在「发布记录」看结果。先验证一台非关键节点，尤其是承载管理网络的 NetBird。
+3. 管理员在同一节点分组批准维护程序指纹和 `custom.adopt` 动作，预览原安装及接管方式，确认后发布。接管、更新、回退的授权相互独立。下发后在「发布记录」看结果。先验证一台非关键节点，尤其是承载管理网络的 NetBird。
+
+### Claude Code 和 Antigravity 的独立程序
+
+| 工具 | 机器级入口 | 受管链接目标 |
+| --- | --- | --- |
+| Claude Code | `/usr/local/bin/claude` | `/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe` |
+| Antigravity | `/usr/local/bin/agy` | `/usr/local/lib/pto-external-tools/antigravity/bin/agy` |
+
+标准链接、软件包记录和实测版本一致时直接使用更新或回退。入口缺失且没有残留软件目录时使用首次安装。入口是独立的 Linux 二进制文件时，选择同版或更高软件版本，先发布「接管检查」，再预览并发布「接管并迁移」。跨版本迁移一次完成接管和版本切换。
+
+- 入口及受管父目录须归 root 所有，组和其他用户不可写。独立程序须允许普通用户执行，不得设置 setuid 或 setgid。需要本机的 RPM 或 dpkg 数据库明确确认文件不属于系统包。检测到重复入口、用户目录链接、启动脚本、未知软件目录或归属不明时，查看「接管受阻」的原因，避免覆盖已有安装。
+- 预览绑定路径、版本、文件身份和 SHA-256。执行器重新检查原件，在独立目录准备签名清单指定的软件，低权限读回版本。独立程序正被使用时，会等待空闲后重新检查。下载期间文件发生变化时会停止。
+- 切换保留命令路径，原文件通过 Linux 原子交换保存在 `/usr/local/bin/.pto-backups/<命令>-<原文件摘要>-<任务ID>`，只有 root 可以进入该目录。新入口验收失败会尝试恢复原件。无法确认恢复或发现第三方改动时报告「待核对」，保留备份和暂存目录。请先核对任务、入口和备份，避免直接重复迁移。
+- 接管后的普通回退使用已登记的旧版本签名包。原件备份用于故障恢复。程序不会更改用户的登录凭据、个人安装或系统包数据库。
 
 ### tmux 从 RPM 迁移到受管二进制
 
@@ -87,7 +101,7 @@ tmux 的目录版本以第三段表示上游字母后缀，例如 `3.8` 对应 `
 - 发布私钥保存在本仓库的 GitHub `release` 环境，公钥在 `publisher/release.pub`。同一仓库新增工具时，管理员仍要在 Center 明确登记该工具并授权。
 - 轮换前，在每个 Center 登记需要保留用来回退的版本。把旧公钥存为 `publisher/retired-<指纹>.pub` 供发布流水线复核历史文件。逐个为工具登记新公钥，同时替换仓库的 `publisher/release.pub` 和 GitHub 环境 Secret，再为新的工具版本发包。Center 继续用原签名验证此前已登记的版本。
 - 每个工具的 Center 声明在 `tools/<id>/pto-tool.json`。系统级入口、允许的平台包和安装布局在 `node/adapter.py`、`node/packages.py` 和 `node/native.py` 中。增加工具时明确其官方来源、固定版本格式、预检、验证和回退行为，并配置刷新策略和手动入口。
-- 要支持接管，在工具目录增加 `adoption.json`、配对的 `custom.adopt-check` 和 `custom.adopt` 动作。策略只接受代码支持的来源与迁移方式，不接受任意安装命令。`node/adoption.py` 负责只读判断，`node/managed_maintenance.py` 执行签名变更，`node/rpm_provider.py` 核实系统包，`node/netbird.py` 提供官方双架构 RPM 的 `format: 3` 输入和守护进程验收。新策略需分别验证原安装、目标入口、占用、失败恢复和权限，不要把任意 RPM 当作可移除的 CLI。
+- 要支持接管，在工具目录增加 `adoption.json`、配对的 `custom.adopt-check` 和 `custom.adopt` 动作。策略只接受代码支持的来源与迁移方式，不接受任意安装命令。`node/cli_adoption.py` 和 `node/cli_maintenance.py` 负责独立程序的检查与切换。`node/adoption.py` 和 `node/managed_maintenance.py` 负责系统包的检查与变更，`node/rpm_provider.py` 核实系统包，`node/netbird.py` 提供官方双架构 RPM 的 `format: 3` 输入和守护进程验收。新策略需分别验证原安装、目标入口、占用、失败恢复和权限，不要把任意 RPM 当作可移除的 CLI。
 - `scripts/catalog.py discover` 生成带工具 ID、目录版本和摘要的输入。npm 使用原有的 `format: 1`，原生工具的 `format: 2` 同时记录上游版本和两个架构的下载地址。发布器把该输入作为 PTO 签名包的 payload，与维护程序一起签名。上游更换分发格式或已发布版本的内容时，流水线会报错，原目录保持可用。
 
 ## 开发验证
